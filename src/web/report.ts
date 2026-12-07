@@ -24,31 +24,30 @@ export interface VerdictMeta {
   title: string;
   summary: string;
   tone: "multi" | "single" | "none" | "limited";
+  /** True when the title shows a pool count ("Yes, 2 pools reached the price"). */
+  dynamicCount?: boolean;
 }
 
 export const VERDICT_META: Record<VerdictKey, VerdictMeta> = {
   observed_multi_pool: {
-    title: "Observed across multiple pools",
-    summary:
-      "At least two evaluable sampled pools recorded a 5-minute candle high at or above the claimed threshold during this UTC hour.",
+    title: "Yes, 2 pools reached the price",
+    summary: "At least two trading pools with enough records reached the price during this hour.",
     tone: "multi",
+    dynamicCount: true,
   },
   observed_single_pool: {
-    title: "Observed in one pool",
-    summary:
-      "Only one evaluable sampled pool reached the claimed threshold during this hour. Other evaluable sampled pools stayed below the threshold.",
+    title: "Yes, one pool reached the price",
+    summary: "One of the pools we could check reached the price during the hour.",
     tone: "single",
   },
   not_observed_in_sample: {
-    title: "Threshold not observed in sample",
-    summary:
-      "None of the evaluable sampled pools recorded a 5-minute candle high at or above the claimed threshold during this UTC hour.",
+    title: "The sampled pools stayed below the price",
+    summary: "None of the pools we could check reached the price during the hour.",
     tone: "none",
   },
   limited_evidence: {
-    title: "Limited evidence",
-    summary:
-      "Coverage was too thin or incomplete to verify the claim across pools. Fewer than two sampled pools met the 3-candle rule or a per-pool candle fetch failed.",
+    title: "There isn't enough data to tell",
+    summary: "Too few pools had enough price records, or some data couldn't be loaded.",
     tone: "limited",
   },
 };
@@ -59,9 +58,13 @@ export interface CandleSlot {
   /** High price of this slot, or null when there is no candle (no interpolation). */
   highUsd: number | null;
   openUsd: number | null;
+  /** Low price of this slot, from OhlcvCandle.low (needed for the full candlestick body). */
+  lowUsd: number | null;
   closeUsd: number | null;
   volumeUsd: number | null;
   timestampUtc: string | null;
+  /** Slot start time as "HH:MM UTC", used by the chart readout and tooltip. */
+  utcLabel: string;
   isPeak: boolean;
 }
 
@@ -95,8 +98,15 @@ export interface SourceLink {
 
 export interface ReportView {
   verdict: VerdictMeta;
+  /** Verdict title with the real pool count where the design shows one. */
+  verdictTitle: string;
   statusKey: VerdictKey;
   countBadge: string;
+  /** "2 / 3" KPI: evaluable pools that reached the threshold over all evaluable pools. */
+  poolsMetKpi: string;
+  /** Highest observed high across evaluable pools, as a signed "% vs claim" figure. */
+  peakVsClaimKpi: string;
+  peakVsClaimTone: "pos" | "neg" | "none";
   warnings: WarningEntry[];
   pools: PoolView[];
   sources: SourceLink[];
@@ -111,6 +121,8 @@ export interface ReportView {
   windowLabel: string;
   thresholdUsd: number;
   thresholdLabel: string;
+  /** Highest observed high across evaluable pools, formatted; "N/A" when none is evaluable. */
+  highestLabel: string;
   observedAtUtc: string;
   observedLabel: string;
   explorerUrl: string;
@@ -195,14 +207,17 @@ export function buildSlots(pool: PoolResult, startUtc: string): CandleSlot[] {
   const peak = peakOf(pool.candles);
   return Array.from({ length: SLOT_COUNT }, (_, index) => {
     const candle = byIndex.get(index);
+    const slotStart = new Date(startMs + index * SLOT_MS).toISOString();
     return {
       index,
       offsetMinutes: index * 5,
       highUsd: candle ? candle.high : null,
       openUsd: candle ? candle.open : null,
+      lowUsd: candle ? candle.low : null,
       closeUsd: candle ? candle.close : null,
       volumeUsd: candle ? candle.volumeUsd : null,
       timestampUtc: candle ? new Date(candle.timestampSec * 1000).toISOString() : null,
+      utcLabel: `${slotStart.slice(11, 16)} UTC`,
       isPeak: peak !== null && candle !== undefined && candle.timestampSec === peak.timestampSec,
     };
   });
@@ -213,6 +228,14 @@ function diffText(pool: PoolResult, thresholdUsd: number): string {
   const pct = ((pool.highestHighUsd - thresholdUsd) / thresholdUsd) * 100;
   if (Math.abs(pct) < 1e-9) return "0.00% (exact match)";
   return `${pct > 0 ? "+" : ""}${pct.toFixed(2)}% vs threshold`;
+}
+
+/** Signed "peak vs claim" figure for the verdict KPI, e.g. "+14.96%". */
+export function peakVsClaim(high: number | null, thresholdUsd: number): { text: string; tone: "pos" | "neg" | "none" } {
+  if (high === null || !Number.isFinite(high) || !(thresholdUsd > 0)) return { text: "N/A", tone: "none" };
+  const pct = ((high - thresholdUsd) / thresholdUsd) * 100;
+  if (Math.abs(pct) < 1e-9) return { text: "0.00%", tone: "pos" };
+  return { text: `${pct > 0 ? "+" : ""}${pct.toFixed(2)}%`, tone: pct >= 0 ? "pos" : "neg" };
 }
 
 function poolOutcomeText(pool: PoolView): string {
@@ -259,7 +282,7 @@ export function sourceLabel(source: SourceRecord): SourceLink | null {
   switch (source.name) {
     case "solana_rpc":
       return source.ok && source.url
-        ? { label: "Solana Explorer: mint account (finalized)", url: source.url, meta: "getAccountInfo Â· jsonParsed" }
+        ? { label: "Solana Explorer: mint account (finalized)", url: source.url, meta: "getAccountInfo \u00b7 jsonParsed" }
         : null;
     case "coingecko_pools":
     case "coingecko_ohlcv":
@@ -333,6 +356,10 @@ export function buildReportView(data: ClaimsResponse, reserves: Map<string, numb
   const met = evaluable.filter((p) => p.metThreshold);
   const statusKey = data.status as VerdictKey;
   const verdict = VERDICT_META[statusKey] ?? VERDICT_META.limited_evidence;
+  // The multi-pool title carries the real pool count ("Yes, 2 pools reached the price"), as in the design.
+  const verdictTitle = verdict.dynamicCount ? `Yes, ${met.length} pools reached the price` : verdict.title;
+  const bestHigh = evaluable.reduce<number | null>((best, p) => (p.highUsd !== null && (best === null || p.highUsd > best) ? p.highUsd : best), null);
+  const peak = peakVsClaim(bestHigh, data.thresholdUsd);
 
   const sources: SourceLink[] = [];
   const seen = new Set<string>();
@@ -366,8 +393,12 @@ export function buildReportView(data: ClaimsResponse, reserves: Map<string, numb
 
   return {
     verdict,
+    verdictTitle,
     statusKey,
     countBadge: `${met.length} of ${evaluable.length} evaluable pools met threshold`,
+    poolsMetKpi: `${met.length} / ${evaluable.length}`,
+    peakVsClaimKpi: peak.text,
+    peakVsClaimTone: peak.tone,
     warnings: data.warnings,
     pools,
     sources,
@@ -382,6 +413,7 @@ export function buildReportView(data: ClaimsResponse, reserves: Map<string, numb
     windowLabel: formatWindow(data.startUtc, data.endUtc),
     thresholdUsd: data.thresholdUsd,
     thresholdLabel: formatUsd(data.thresholdUsd),
+    highestLabel: formatUsd(bestHigh),
     observedAtUtc: data.observedAtUtc,
     observedLabel: formatUtcSeconds(data.observedAtUtc),
     explorerUrl: data.mintVerification.explorerUrl || `https://explorer.solana.com/address/${data.mint}`,

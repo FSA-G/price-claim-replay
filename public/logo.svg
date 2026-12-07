@@ -1,9 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" role="img" aria-labelledby="judul">
-  <title id="judul">Price Claim Replay</title>
-  <path d="m9.5 11 4.3 4.3 8.7-8.7M6 23.5h20" fill="none" stroke="#0F5C4D" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
-  <g fill="#0F5C4D">
-    <circle cx="6" cy="23.5" r="2.5"/>
-    <circle cx="16" cy="23.5" r="2.5"/>
-    <circle cx="26" cy="23.5" r="2.5"/>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 32 32">
+  <path d="M16 1C28.5 1 31 3.5 31 16S28.5 31 16 31 1 28.5 1 16 3.5 1 16 1Z" fill="#0B1F1C" stroke="#34D399" stroke-width="1.2"/>
+  <path d="m10.2 13.2 4.1 4.1 7.9-8" fill="none" stroke="#34D399" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M8 23h16" stroke="#E2E8F0" stroke-width="1.6"/>
+  <g fill="#38BDF8"><circle cx="8" cy="23" r="2"/><circle cx="16" cy="23" r="2"/><circle cx="24" cy="23" r="2"/></g>
 </svg>

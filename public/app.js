@@ -2,10 +2,11 @@
  * Price Claim Replay client script (vanilla JS, no dependencies).
  *
  * - Form validation before calling GET /api/claims.
- * - States: loading, the 4 verdict results, errors 400/404/429/503.
+ * - States: empty, 3-stage loading pipeline, the 4 verdict results, errors 400/404/429/503.
+ * - Theme toggle (dark by default, remembered in localStorage when allowed).
  * - Copy evidence summary (with CoinGecko attribution) and preview the text.
- * - Twelve-slot candle chart per pool from the contract's (timestamp, high) candles.
- * - Every dynamic string is escaped before it reaches innerHTML.
+ * - Interactive true-OHLC candlestick chart per pool: hover/focus readout + SVG tooltip.
+ * - Every dynamic string is escaped before it reaches innerHTML; no inline styles (CSP-safe).
  */
 (function () {
   "use strict";
@@ -20,6 +21,26 @@
   var SLOT_MS = 5 * 60 * 1000;
   var BASE58_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
   var ATTRIBUTION_URL = "https://www.coingecko.com/en/api";
+
+  /** Only https links are rendered; anything else falls back to the CoinGecko attribution URL. */
+  function safeUrl(value) {
+    var url = typeof value === "string" ? value.trim() : "";
+    return /^https:\/\//i.test(url) ? url : ATTRIBUTION_URL;
+  }
+  var THEME_KEY = "pcr-theme";
+  var VERDICT_ICONS = {
+    multi: '<svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2L3 7v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V7l-9-5z"/><path d="M8.5 12.2l2.3 2.3 4.8-5"/></svg>',
+    single: '<svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="M7 8l5-5 5 5"/><circle cx="12" cy="19.5" r="1.5" fill="currentColor" stroke="none"/></svg>',
+    none: '<svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12h8"/><path d="M15 9l-6 6"/></svg>',
+    limited: '<svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>',
+  };
+  var CHART_W = 460;
+  var CHART_H = 178;
+  var PAD_L = 92;
+  var PAD_R = 12;
+  var PAD_T = 26;
+  var PLOT_H = CHART_H - PAD_T - 26;
+  var SLOT_W = (CHART_W - PAD_L - PAD_R) / 12;
 
   var reportSurface = document.getElementById("report-surface");
   var liveAnnouncer = document.getElementById("live-announcer");
@@ -41,6 +62,7 @@
 
   var requestSerial = 0;
   var loadingTimers = [];
+  var activeCharts = {};
 
   /* ---------- util ---------- */
 
@@ -79,6 +101,14 @@
     return "$" + n.toFixed(9);
   }
 
+  function formatCompactUsd(val) {
+    if (val === null || val === undefined || !isFinite(Number(val))) return "n/a";
+    var n = Number(val);
+    if (Math.abs(n) >= 1e6) return "$" + (n / 1e6).toFixed(2) + "M";
+    if (Math.abs(n) >= 1e3) return "$" + (n / 1e3).toFixed(1) + "K";
+    return "$" + n.toFixed(0);
+  }
+
   function formatUtcShort(iso) {
     if (!iso) return "N/A";
     var ms = Date.parse(iso);
@@ -110,6 +140,12 @@
     return addr.slice(0, 6) + "..." + addr.slice(-6);
   }
 
+  function diffPct(high, thresholdUsd) {
+    if (high === null || high === undefined || !isFinite(high) || !(thresholdUsd > 0)) return { text: "N/A", tone: "none" };
+    var pct = ((high - thresholdUsd) / thresholdUsd) * 100;
+    return { text: (pct >= 0 ? "+" : "") + pct.toFixed(2) + "% vs claim", tone: pct >= 0 ? "pos" : "neg" };
+  }
+
   /** English warning text per contract code (finding QA-2). */
   var WARNING_TEXT = {
     NO_ELIGIBLE_POOLS: "No pool for this mint was created before the window start, so the sample is empty.",
@@ -119,12 +155,12 @@
 
   /** English error message per API code; raw server messages are never shown. */
   var ERROR_TEXT = {
-    VALIDATION_ERROR: "The request could not be processed because one or more input parameters failed validation.",
-    MINT_NOT_FOUND: "No SPL Token or Token-2022 mint account was found for this address on Solana mainnet.",
-    RATE_LIMITED: "The public request limit for Price Claim Replay has been reached.",
-    UPSTREAM_UNAVAILABLE: "Solana RPC mint verification or initial pool sampling could not be completed right now.",
-    INTERNAL: "The verification could not be completed because of a server error.",
-    NETWORK: "The app server could not be reached. Check that it is running and try again.",
+    VALIDATION_ERROR: "Correct the highlighted information in the form and check the price again.",
+    MINT_NOT_FOUND: "Check that you pasted the token’s own Solana address.",
+    RATE_LIMITED: "Wait a moment before checking the same price again.",
+    UPSTREAM_UNAVAILABLE: "We couldn’t finish looking up the token or its trading records.",
+    INTERNAL: "The check could not be completed. Please try again.",
+    NETWORK: "We couldn’t reach the app. Check that it is running and try again.",
   };
 
   function warningText(entry) {
@@ -163,6 +199,53 @@
   function setExampleBusy(key, busy) {
     exampleBtns.forEach(function (btn) {
       if (btn.getAttribute("data-example") === key) btn.setAttribute("aria-busy", busy ? "true" : "false");
+    });
+  }
+
+  /* ---------- tema (gelap default, terang bila diminta) ---------- */
+
+  function readStoredTheme() {
+    try {
+      var saved = window.localStorage.getItem(THEME_KEY);
+      return saved === "light" || saved === "dark" ? saved : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function storeTheme(theme) {
+    try {
+      window.localStorage.setItem(THEME_KEY, theme);
+    } catch (err) {
+      /* private mode or blocked storage: keep the choice for this page only */
+    }
+  }
+
+  function applyTheme(theme) {
+    var root = document.documentElement;
+    root.setAttribute("data-theme", theme);
+    var btn = document.getElementById("theme-toggle");
+    var label = document.getElementById("theme-label");
+    var icon = document.getElementById("theme-icon");
+    var isLight = theme === "light";
+    if (btn) {
+      btn.setAttribute("aria-pressed", String(isLight));
+      btn.setAttribute("aria-label", isLight ? COPY.themeToggleAriaToDark : COPY.themeToggleAriaToLight);
+    }
+    if (label) label.textContent = isLight ? COPY.themeToggleToDark : COPY.themeToggleToLight;
+    if (icon) {
+      icon.innerHTML = isLight
+        ? '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>'
+        : '<circle cx="12" cy="12" r="5"></circle><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"></path>';
+    }
+  }
+
+  var themeToggle = document.getElementById("theme-toggle");
+  if (themeToggle) {
+    themeToggle.addEventListener("click", function () {
+      var next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      applyTheme(next);
+      storeTheme(next);
     });
   }
 
@@ -252,13 +335,13 @@
       showFieldError(e.field, e.message);
     });
     formErrorSummary.innerHTML =
-      '<p class="form-alert-title">Fix ' + errors.length + " input " + (errors.length === 1 ? "issue" : "issues") + " before replaying</p>" +
+      "<strong>Fix " + errors.length + " " + (errors.length === 1 ? "field" : "fields") + " to replay this claim:</strong>" +
       "<ul>" + errors.map(function (e) { return "<li>" + escapeHtml(e.message) + "</li>"; }).join("") + "</ul>";
     formErrorSummary.classList.remove("hidden");
     formErrorSummary.focus();
-    renderErrorState(400, "Check your claim parameters", "Fix the highlighted fields on the left to run a valid 60-minute UTC price replay.", errors.map(function (e) { return e.message; }), COPY.backToFormBtn, function () {
+    renderErrorState(400, "Check the highlighted fields", errorText("VALIDATION_ERROR"), errors.map(function (e) { return e.message; }), COPY.backToFormBtn, function () {
       formErrorSummary.focus();
-    }, 400);
+    }, "VALIDATION_ERROR");
   }
 
   function applyForm(entry) {
@@ -271,84 +354,59 @@
     updateWindowPreview();
   }
 
-  /* ---------- keadaan kosong & muat ---------- */
+  /* ---------- empty & loading states ---------- */
 
-  function stepsHtml() {
-    return (COPY.emptySteps || []).map(function (s) {
-      return '<div class="step-item"><h3 class="step-title">' + escapeHtml(s[0]) + '</h3><p class="step-desc">' + escapeHtml(s[1]) + "</p></div>";
-    }).join("");
+  function emptyStateHtml() {
+    return '<div class="empty-state">' +
+      '<h2 class="empty-heading">' + escapeHtml(COPY.emptyHeading) + "</h2>" +
+      '<p class="empty-lead">' + escapeHtml(COPY.emptyLead) + "</p>" +
+      '<a class="btn btn-secondary" href="#form-heading">' + escapeHtml(COPY.emptyCta) + "</a>" +
+      '<details class="technical-details"><summary>' + escapeHtml(COPY.emptyDetails) + "</summary>" +
+      "<p>" + escapeHtml(COPY.emptyExplain) + "</p>" +
+      "<ul>" +
+      "<li>" + escapeHtml(COPY.verdictLegendMulti) + "</li>" +
+      "<li>" + escapeHtml(COPY.verdictLegendSingle) + "</li>" +
+      "<li>" + escapeHtml(COPY.verdictLegendNone) + "</li>" +
+      "<li>" + escapeHtml(COPY.verdictLegendLimited) + "</li>" +
+      "</ul></details></div>";
   }
 
   function renderEmptyState() {
+    activeCharts = {};
     reportSurface.setAttribute("aria-busy", "false");
-    reportSurface.innerHTML =
-      '<div class="empty-state">' +
-      '<h2 class="empty-heading">' + escapeHtml(COPY.emptyHeading) + "</h2>" +
-      '<p class="empty-lead">' + escapeHtml(COPY.emptyLead) + "</p>" +
-      '<div class="steps-grid">' + stepsHtml() + "</div>" +
-      '<p class="empty-footer-note">' + escapeHtml(COPY.emptyFooterNote) + "</p>" +
-      "</div>";
-    announce("Showing empty state. Choose a curated example or enter claim parameters.");
+    reportSurface.innerHTML = emptyStateHtml();
+    announce("Showing the empty state. Choose a saved example or enter a token, time and price.");
   }
 
-  function skeletonBlock() {
-    return (
-      '<div class="skeleton-block" aria-hidden="true">' +
-      '<div class="skeleton-line short"></div>' +
-      '<div class="skeleton-line med"></div>' +
-      '<div class="skeleton-line last"></div>' +
-      "</div>"
-    );
-  }
-
-  function renderLoadingState(mintText) {
+  function renderLoadingState() {
+    activeCharts = {};
     reportSurface.setAttribute("aria-busy", "true");
-    var safeMint = mintText ? truncateAddress(mintText) : "mint account";
     reportSurface.innerHTML =
-      '<div class="loading-header">' +
-      '<div class="spinner" aria-hidden="true"></div>' +
-      "<div>" +
-      '<h2 class="panel-title">' + escapeHtml(COPY.loadingHeading) + "</h2>" +
-      '<p class="panel-subtitle">Verifying <span class="mono">' + escapeHtml(safeMint) + "</span> against Solana RPC and the configured pool data source.</p>" +
-      "</div></div>" +
-      '<ol class="loading-steps">' +
-      (COPY.loadingSteps || []).map(function (s, i) {
-        return '<li class="loading-step' + (i === 0 ? " loading-step-active" : "") + '">' + escapeHtml(s) + "</li>";
-      }).join("") +
-      "</ol>" +
-      skeletonBlock() + skeletonBlock() + skeletonBlock();
-    announce("Loading price claim replay.");
+      '<div class="loading-panel">' +
+      '<h2 class="loading-heading">' + escapeHtml(COPY.loadingHeading) + "</h2>" +
+      '<p class="loading-sub">' + escapeHtml(COPY.loadingSub) + "</p>" +
+      '<div class="skeleton-stack" aria-hidden="true"><div class="skel skel-verdict"></div><div class="skel skel-chart"></div></div>' +
+      "</div>";
+    announce("Checking the token and its trading records.");
   }
 
-  /** Advance the loading-step highlight while the request runs. */
-  function advanceLoadingSteps() {
-    var steps = reportSurface.querySelectorAll(".loading-step");
-    var i = 0;
-    var timer = window.setInterval(function () {
-      if (!document.body.contains(reportSurface) || steps.length === 0) {
-        window.clearInterval(timer);
-        return;
-      }
-      i = Math.min(i + 1, steps.length - 1);
-      steps.forEach(function (el, idx) {
-        el.classList.toggle("loading-step-active", idx === i);
-      });
-    }, 2500);
-    loadingTimers.push(timer);
-  }
+  /* ---------- OHLC chart ---------- */
 
-  /* ---------- grafik ---------- */
+  function formatAxisUsd(value) {
+    if (!isFinite(value)) return "N/A";
+    if (value > 0 && value < 0.00001) return "$" + value.toExponential(2);
+    if (value >= 10000) return formatCompactUsd(value);
+    return formatUsd(value);
+  }
 
   function buildSlots(pool, startUtc) {
     var startMs = Date.parse(startUtc);
     var byIndex = {};
-    (pool.candles || []).forEach(function (c) {
-      var idx = Math.floor((c.timestampSec * 1000 - startMs) / SLOT_MS);
-      if (idx >= 0 && idx < 12) byIndex[idx] = c;
-    });
     var peakTs = null;
     var peakHigh = -Infinity;
     (pool.candles || []).forEach(function (c) {
+      var idx = Math.floor((c.timestampSec * 1000 - startMs) / SLOT_MS);
+      if (idx >= 0 && idx < 12) byIndex[idx] = c;
       if (c.high > peakHigh) {
         peakHigh = c.high;
         peakTs = c.timestampSec;
@@ -356,72 +414,249 @@
     });
     var slots = [];
     for (var i = 0; i < 12; i += 1) {
-      var c = byIndex[i];
+      var c = byIndex[i] || null;
       slots.push({
         index: i,
-        highUsd: c ? c.high : null,
+        offsetMin: i * 5,
+        open: c ? c.open : null,
+        high: c ? c.high : null,
+        low: c ? c.low : null,
+        close: c ? c.close : null,
+        volumeUsd: c ? c.volumeUsd : null,
         isPeak: c ? c.timestampSec === peakTs : false,
+        utcLabel: new Date(startMs + i * SLOT_MS).toISOString().slice(11, 16) + " UTC",
       });
     }
     return slots;
   }
 
-  function renderCandleSvg(pool, thresholdUsd, tone) {
-    var slots = buildSlots(pool, reportStartUtc);
-    var values = slots.filter(function (s) { return s.highUsd !== null; }).map(function (s) { return s.highUsd; });
-    var ariaLabel = pool.dex + " 12 five-minute candle slots: " + pool.candleCount + " active candles, peak " + formatUsd(pool.highestHighUsd) + " compared to threshold " + formatUsd(thresholdUsd) + ".";
-    if (values.length === 0) {
-      return '<svg class="candle-svg" viewBox="0 0 360 84" role="img" aria-label="' + escapeHtml(ariaLabel) + '"><text x="180" y="46" text-anchor="middle" font-size="11" font-family="var(--font-mono)" fill="var(--ink-muted)">No active candles</text></svg>';
+  function readoutHtml(slot, thresholdUsd, isPeak) {
+    if (!slot || slot.high === null) {
+      return '<span><strong class="mono">' + escapeHtml(slot ? slot.utcLabel : "--") + "</strong> \u2014 " + escapeHtml(COPY.readoutEmpty) + "</span>";
     }
-    var candidates = values.concat([thresholdUsd]);
-    var maxVal = Math.max.apply(null, candidates) * 1.08;
-    var minVal = Math.min.apply(null, candidates) * 0.92;
-    var span = Math.max(maxVal - minVal, 1e-12);
-    var WIDTH = 360;
-    var HEIGHT = 84;
-    var PAD_TOP = 10;
-    var PAD_BOTTOM = 22;
-    var plotH = HEIGHT - PAD_TOP - PAD_BOTTOM;
-    var slotW = WIDTH / 12;
-    var baseY = PAD_TOP + plotH;
-    function yFor(v) {
-      return PAD_TOP + plotH - ((v - minVal) / span) * plotH;
+    if (isPeak) {
+      return "<span>" + escapeHtml(COPY.readoutHighest) + " " + escapeHtml(slot.utcLabel) + " <strong>" + escapeHtml(formatUsd(slot.high)) + "</strong></span>";
     }
-    var metColor = tone === "single" ? "var(--chart-bar-single)" : "var(--chart-bar-met)";
-    var bars = "";
-    var peakLabel = "";
-    slots.forEach(function (slot) {
-      var x = (slot.index * slotW + 5).toFixed(1);
-      var barW = (slotW - 10).toFixed(1);
-      if (slot.highUsd === null) {
-        bars += '<rect x="' + x + '" y="' + (baseY - 3).toFixed(1) + '" width="' + barW + '" height="3" rx="1" fill="var(--chart-bar-empty)" />';
-      } else {
-        var topY = yFor(slot.highUsd);
-        var barH = Math.max(4, baseY - topY);
-        var fill = slot.highUsd >= thresholdUsd ? metColor : "var(--chart-bar-below)";
-        bars += '<rect x="' + x + '" y="' + topY.toFixed(1) + '" width="' + barW + '" height="' + barH.toFixed(1) + '" rx="2" fill="' + fill + '" />';
-        if (slot.isPeak) {
-          var cx = (slot.index * slotW + slotW / 2).toFixed(1);
-          bars += '<circle cx="' + cx + '" cy="' + (topY - 3.5).toFixed(1) + '" r="2.8" fill="' + fill + '" />';
-          peakLabel = '<text class="peak-label" x="' + cx + '" y="' + (topY - 8).toFixed(1) + '" text-anchor="middle" fill="var(--ink-secondary)">Peak</text>';
-        }
-      }
-      if (slot.index === 0 || slot.index === 5 || slot.index === 11) {
-        var lx = (slot.index * slotW + slotW / 2).toFixed(1);
-        bars += '<text x="' + lx + '" y="' + (HEIGHT - 5) + '" text-anchor="middle" font-size="9" font-family="var(--font-mono)" fill="var(--ink-muted)">+' + slot.index * 5 + "m</text>";
-      }
-    });
-    var threshY = yFor(thresholdUsd).toFixed(1);
+    var d = diffPct(slot.high, thresholdUsd);
     return (
-      '<svg class="candle-svg" viewBox="0 0 ' + WIDTH + " " + HEIGHT + '" role="img" aria-label="' + escapeHtml(ariaLabel) + '">' +
-      '<line x1="0" y1="' + baseY + '" x2="' + WIDTH + '" y2="' + baseY + '" stroke="var(--chart-grid)" stroke-width="1" />' +
-      bars + peakLabel +
-      '<line x1="0" y1="' + threshY + '" x2="' + WIDTH + '" y2="' + threshY + '" stroke="var(--chart-threshold)" stroke-width="1.25" stroke-dasharray="4 3" />' +
-      "</svg>"
+      "<span><strong>" + escapeHtml(slot.utcLabel) + "</strong></span>" +
+      '<span class="readout-ohlc">' +
+      "<span>Open <strong>" + escapeHtml(formatUsd(slot.open)) + "</strong></span>" +
+      "<span>High <strong>" + escapeHtml(formatUsd(slot.high)) + "</strong></span>" +
+      "<span>Low <strong>" + escapeHtml(formatUsd(slot.low)) + "</strong></span>" +
+      "<span>Close <strong>" + escapeHtml(formatUsd(slot.close)) + "</strong></span>" +
+      '<span class="chart-extra">Volume <strong>' + escapeHtml(formatCompactUsd(slot.volumeUsd)) + "</strong></span>" +
+      '<span class="chart-extra ' + (d.tone === "neg" ? "delta-neg" : "delta-pos") + '">' + escapeHtml(d.text) + "</span>" +
+      "</span>"
     );
   }
 
-  /* ---------- laporan bukti ---------- */
+  function renderCandleSvg(pool, thresholdUsd, chartId) {
+    var slots = buildSlots(pool, reportStartUtc);
+    var ariaLabel = pool.dex + " 12 five-minute OHLC candle slots: " + pool.candleCount + " active candles, peak " + formatUsd(pool.highestHighUsd) + " compared to threshold " + formatUsd(thresholdUsd) + ".";
+    var prices = [thresholdUsd];
+    slots.forEach(function (s) {
+      if (s.high !== null) [s.high, s.low, s.open, s.close].forEach(function (v) { if (v !== null && isFinite(v)) prices.push(v); });
+    });
+    if (prices.length === 1) {
+      return '<div class="chart-shell"><div class="chart-topbar"><span>12 five-minute OHLC slots (gaps preserved)</span><span class="mono">Claim line: ' + escapeHtml(formatUsd(thresholdUsd)) + '</span></div>' +
+        '<svg class="ohlc-svg" viewBox="0 0 ' + CHART_W + ' 120" role="img" aria-label="' + escapeHtml(ariaLabel) + '">' +
+        '<text x="230" y="56" text-anchor="middle" font-size="12" font-family="var(--font-mono)" fill="var(--chart-axis)">' + escapeHtml(COPY.chartEmpty) + "</text></svg>" +
+        '<div class="chart-tools" data-tools="' + escapeHtml(chartId) + '"></div></div>';
+    }
+    var rawMax = Math.max.apply(null, prices);
+    var rawMin = Math.min.apply(null, prices);
+    var pad = Math.max((rawMax - rawMin) * 0.18, rawMax * 0.015, 1e-12);
+    var maxVal = rawMax + pad;
+    var minVal = Math.max(0, rawMin - pad * 0.7);
+    var span = Math.max(maxVal - minVal, 1e-12);
+    function yFor(v) {
+      return PAD_T + PLOT_H - ((v - minVal) / span) * PLOT_H;
+    }
+    var grid = "";
+    for (var g = 0; g <= 3; g += 1) {
+      var ratio = g / 3;
+      var gy = (PAD_T + ratio * PLOT_H).toFixed(1);
+      grid += '<line x1="' + PAD_L + '" y1="' + gy + '" x2="' + (CHART_W - PAD_R) + '" y2="' + gy + '" stroke="var(--chart-grid)" stroke-width="1"/>';
+      grid += '<text class="axis-label" x="' + (PAD_L - 6) + '" y="' + (Number(gy) + 3.5).toFixed(1) + '" text-anchor="end" font-size="11" font-family="var(--font-mono)" fill="var(--chart-axis)">' + escapeHtml(formatAxisUsd(maxVal - ratio * span)) + "</text>";
+    }
+    var candles = "";
+    var hits = "";
+    var peakMarker = "";
+    var peakX = null;
+    var peakY = null;
+    var peakHigh = 0;
+    var peakPillX = 0;
+    var peakPillY = 0;
+    var tableRows = "";
+    slots.forEach(function (s) {
+      var sx = PAD_L + s.index * SLOT_W;
+      var cx = sx + SLOT_W / 2;
+      var bodyW = Math.max(9, SLOT_W - 14);
+      var bx = cx - bodyW / 2;
+      if (s.high === null) {
+        candles += '<line x1="' + bx.toFixed(1) + '" y1="' + (PAD_T + PLOT_H - 4).toFixed(1) + '" x2="' + (bx + bodyW).toFixed(1) + '" y2="' + (PAD_T + PLOT_H - 4).toFixed(1) + '" stroke="var(--chart-empty)" stroke-width="2" stroke-dasharray="3 2"/>';
+      } else {
+        var yH = yFor(s.high);
+        var yL = yFor(s.low === null ? s.high : s.low);
+        var yO = yFor(s.open === null ? s.high : s.open);
+        var yC = yFor(s.close === null ? s.high : s.close);
+        var rose = s.close >= s.open;
+        var crossed = s.high >= thresholdUsd;
+        var bodyTop = Math.min(yO, yC);
+        var bodyH = Math.max(3, Math.abs(yC - yO));
+        var stroke = rose ? "var(--chart-bull)" : "var(--chart-bear)";
+        var fill = rose ? "var(--chart-field)" : stroke;
+        candles += '<g class="candle-group slot-' + s.index + '">' +
+          '<line x1="' + cx.toFixed(1) + '" y1="' + yH.toFixed(1) + '" x2="' + cx.toFixed(1) + '" y2="' + yL.toFixed(1) + '" stroke="' + stroke + '" stroke-width="' + (crossed ? "2" : "1.5") + '" stroke-linecap="round"/>' +
+          '<rect x="' + bx.toFixed(1) + '" y="' + bodyTop.toFixed(1) + '" width="' + bodyW.toFixed(1) + '" height="' + bodyH.toFixed(1) + '" rx="2" fill="' + fill + '" stroke="' + stroke + '" stroke-width="' + (crossed ? "1" : "0.6") + '"/></g>';
+        if (s.isPeak) {
+          peakX = cx;
+          peakY = yH;
+          peakHigh = s.high;
+        }
+        tableRows += '<tr><th scope="row">' + escapeHtml(s.utcLabel.slice(0, 5)) + "</th><td>" + escapeHtml(formatUsd(s.open)) + "</td><td>" + escapeHtml(formatUsd(s.high)) + "</td><td>" + escapeHtml(formatUsd(s.low)) + "</td><td>" + escapeHtml(formatUsd(s.close)) + "</td></tr>";
+      }
+      if (s.high === null) tableRows += '<tr><th scope="row">' + escapeHtml(s.utcLabel.slice(0, 5)) + '</th><td colspan="4">No candle recorded</td></tr>';
+      if (s.index === 0 || s.index === 3 || s.index === 6 || s.index === 9 || s.index === 11) {
+        candles += '<text class="axis-label" x="' + cx.toFixed(1) + '" y="' + (CHART_H - 7) + '" text-anchor="middle" font-size="11" font-family="var(--font-mono)" fill="var(--chart-axis)">+' + s.offsetMin + "m</text>";
+      }
+      var slotLabel = s.high !== null
+        ? s.utcLabel + " \u2014 Open " + formatUsd(s.open) + ", High " + formatUsd(s.high) + ", Low " + formatUsd(s.low) + ", Close " + formatUsd(s.close)
+        : s.utcLabel + " \u2014 No candle recorded (not interpolated)";
+      hits += '<rect class="candle-slot-hit" tabindex="0" role="button" aria-label="' + escapeHtml(slotLabel) + '" data-chart="' + escapeHtml(chartId) + '" data-slot="' + s.index + '" data-cx="' + cx.toFixed(1) + '" x="' + sx.toFixed(1) + '" y="' + PAD_T + '" width="' + SLOT_W.toFixed(1) + '" height="' + PLOT_H + '"/>';
+    });
+    // Both pills stay inside the plot and never share a band (finding QA v4 #1).
+    var PILL_H = 16;
+    var PEAK_PILL_W = 110;
+    var CLAIM_PILL_W = 98;
+    var CLAIM_PILL_X = CHART_W - PAD_R - CLAIM_PILL_W;
+    var threshY = yFor(thresholdUsd);
+    var threshPillY = Math.max(PAD_T, Math.min(PAD_T + PLOT_H - PILL_H, threshY + 4));
+    if (peakX !== null && peakY !== null) {
+      peakPillX = Math.max(PAD_L + 2, Math.min(CHART_W - PAD_R - PEAK_PILL_W, peakX - PEAK_PILL_W / 2));
+      peakPillY = Math.max(3, peakY - 23);
+      var sameBand = peakPillY < threshPillY + PILL_H + 2 && threshPillY < peakPillY + PILL_H + 2;
+      var sameColumn = peakPillX < CLAIM_PILL_X + CLAIM_PILL_W && CLAIM_PILL_X < peakPillX + PEAK_PILL_W;
+      if (sameBand && sameColumn) {
+        var leftX = CLAIM_PILL_X - PEAK_PILL_W - 4;
+        if (leftX >= PAD_L + 2 && peakPillX + PEAK_PILL_W > leftX && peakPillX < CLAIM_PILL_X + CLAIM_PILL_W) {
+          peakPillX = leftX;
+        } else {
+          peakPillY = Math.max(3, threshPillY - PILL_H - 4);
+        }
+      }
+      peakMarker = '<g class="peak-marker">' +
+        '<circle cx="' + peakX.toFixed(1) + '" cy="' + peakY.toFixed(1) + '" r="6" fill="var(--chart-peak-bg)" opacity="0.28"/>' +
+        '<circle cx="' + peakX.toFixed(1) + '" cy="' + peakY.toFixed(1) + '" r="3.2" fill="var(--chart-peak-bg)"/>' +
+        '<rect x="' + peakPillX.toFixed(1) + '" y="' + peakPillY.toFixed(1) + '" width="' + PEAK_PILL_W + '" height="' + PILL_H + '" rx="4" fill="var(--chart-peak-bg)"/>' +
+        '<text x="' + (peakPillX + PEAK_PILL_W / 2).toFixed(1) + '" y="' + (peakPillY + 11.2).toFixed(1) + '" text-anchor="middle" font-size="10" font-weight="700" font-family="var(--font-mono)" fill="var(--chart-peak-ink)">Peak ' + escapeHtml(formatUsd(peakHigh)) + "</text></g>";
+    }
+    var thresholdLayer = '<g class="threshold-layer">' +
+      '<line x1="' + PAD_L + '" y1="' + threshY.toFixed(1) + '" x2="' + (CHART_W - PAD_R) + '" y2="' + threshY.toFixed(1) + '" stroke="var(--chart-threshold)" stroke-width="1.5" stroke-dasharray="5 4"/>' +
+      '<rect x="' + CLAIM_PILL_X + '" y="' + threshPillY.toFixed(1) + '" width="' + CLAIM_PILL_W + '" height="' + PILL_H + '" rx="4" fill="var(--chart-threshold-pill)"/>' +
+      '<text x="' + (CLAIM_PILL_X + CLAIM_PILL_W / 2) + '" y="' + (threshPillY + 11.2).toFixed(1) + '" text-anchor="middle" font-size="9.5" font-weight="700" font-family="var(--font-mono)" fill="var(--chart-threshold-ink)">Claim ' + escapeHtml(formatUsd(thresholdUsd)) + "</text></g>";
+    var id = escapeHtml(chartId);
+    var overlay = '<line id="' + id + '-crosshair" class="svg-crosshair" x1="0" y1="' + PAD_T + '" x2="0" y2="' + (PAD_T + PLOT_H) + '" stroke="var(--chart-crosshair)" stroke-width="1.2" stroke-dasharray="3 3"/>' +
+      '<g id="' + id + '-tooltip" class="svg-tooltip" aria-hidden="true" transform="translate(0,0)">' +
+      '<rect x="0" y="0" width="182" height="60" rx="6" fill="var(--chart-tooltip-bg)" stroke="var(--chart-tooltip-border)" stroke-width="1.2"/>' +
+      '<text id="' + id + '-tt-t1" x="9" y="15" font-size="10" font-weight="700" font-family="var(--font-mono)" fill="var(--chart-axis)"></text>' +
+      '<text id="' + id + '-tt-t2" x="9" y="29" font-size="9.5" font-family="var(--font-mono)" fill="var(--ink)"></text>' +
+      '<text id="' + id + '-tt-t3" x="9" y="41" font-size="9.5" font-family="var(--font-mono)" fill="var(--ink)"></text>' +
+      '<text id="' + id + '-tt-t4" x="9" y="53" font-size="8.2" font-family="var(--font-mono)" fill="var(--ink)"></text></g>';
+    var peakSlot = slots.filter(function (s) { return s.isPeak; })[0] || slots[0];
+    activeCharts[chartId] = { slots: slots, thresholdUsd: thresholdUsd, selected: peakSlot ? peakSlot.index : 0 };
+    return '<div class="chart-shell">' +
+      '<div class="chart-topbar"><div class="chart-legend">' +
+      '<span class="cl-item"><span class="cl-swatch"></span>' + escapeHtml(COPY.chartLegendUp) + "</span>" +
+      '<span class="cl-item"><span class="cl-swatch sw-bear"></span>' + escapeHtml(COPY.chartLegendDown) + "</span>" +
+      '<span class="cl-item"><span class="cl-swatch sw-thresh"></span>' + escapeHtml(COPY.chartLegendThreshold) + "</span></div></div>" +
+      '<div class="chart-readout" aria-live="polite" id="' + id + '-readout">' + readoutHtml(peakSlot, thresholdUsd, true) + "</div>" +
+      '<svg class="ohlc-svg" viewBox="0 0 ' + CHART_W + " " + CHART_H + '" role="group" aria-label="' + escapeHtml(ariaLabel) + '">' +
+      grid + '<line x1="' + PAD_L + '" y1="' + (PAD_T + PLOT_H) + '" x2="' + (CHART_W - PAD_R) + '" y2="' + (PAD_T + PLOT_H) + '" stroke="var(--border-strong)" stroke-width="1"/>' +
+      candles + thresholdLayer + peakMarker + overlay + hits + "</svg>" +
+      '<div class="chart-tools" data-tools="' + id + '">' +
+      '<button class="btn" type="button" data-step="-1" aria-label="' + escapeHtml(COPY.chartPrevAria) + '">' + escapeHtml(COPY.chartPrev) + "</button>" +
+      '<button class="btn" type="button" data-step="1" aria-label="' + escapeHtml(COPY.chartNextAria) + '">' + escapeHtml(COPY.chartNext) + "</button></div>" +
+      '<details class="ohlc-table"><summary>' + escapeHtml(COPY.chartTableSummary) + "</summary>" +
+      '<table><caption class="sr-only">' + escapeHtml(COPY.chartTableCaption) + "</caption>" +
+      '<thead><tr><th scope="col">UTC</th><th scope="col">Open</th><th scope="col">High</th><th scope="col">Low</th><th scope="col">Close</th></tr></thead>' +
+      "<tbody>" + tableRows + "</tbody></table></details></div>";
+  }
+
+  /** Hover/focus/keys: only SVG attributes and classes change (no inline styles). */
+  function bindChartTooltips() {
+    Array.prototype.forEach.call(reportSurface.querySelectorAll(".candle-slot-hit"), function (rect) {
+      var chartId = rect.getAttribute("data-chart");
+      var slotIdx = Number(rect.getAttribute("data-slot"));
+      var cx = Number(rect.getAttribute("data-cx"));
+      function show() {
+        var info = activeCharts[chartId];
+        if (!info) return;
+        var slot = info.slots[slotIdx];
+        info.selected = slotIdx;
+        var readout = document.getElementById(chartId + "-readout");
+        if (readout) readout.innerHTML = readoutHtml(slot, info.thresholdUsd, false);
+        var cross = document.getElementById(chartId + "-crosshair");
+        if (cross) {
+          cross.setAttribute("x1", String(cx));
+          cross.setAttribute("x2", String(cx));
+          cross.classList.add("is-visible");
+        }
+        var tt = document.getElementById(chartId + "-tooltip");
+        if (!tt) return;
+        tt.setAttribute("transform", "translate(" + (cx > 256 ? cx - 190 : cx + 8).toFixed(1) + ",28)");
+        var t1 = document.getElementById(chartId + "-tt-t1");
+        var t2 = document.getElementById(chartId + "-tt-t2");
+        var t3 = document.getElementById(chartId + "-tt-t3");
+        var t4 = document.getElementById(chartId + "-tt-t4");
+        if (slot && slot.high !== null) {
+          t1.textContent = slot.utcLabel + " (+" + slot.offsetMin + "m)";
+          t2.textContent = "O " + formatUsd(slot.open) + "  H " + formatUsd(slot.high);
+          t3.textContent = "L " + formatUsd(slot.low) + "  C " + formatUsd(slot.close);
+          t4.textContent = "Vol " + formatCompactUsd(slot.volumeUsd) + " / " + diffPct(slot.high, info.thresholdUsd).text;
+        } else {
+          t1.textContent = slot.utcLabel + " (+" + slot.offsetMin + "m)";
+          t2.textContent = "No candle recorded";
+          t3.textContent = "Empty slot omitted";
+          t4.textContent = "No gap-filling applied";
+        }
+        tt.classList.add("is-visible");
+      }
+      function hide() {
+        var cross = document.getElementById(chartId + "-crosshair");
+        var tt = document.getElementById(chartId + "-tooltip");
+        if (cross) cross.classList.remove("is-visible");
+        if (tt) tt.classList.remove("is-visible");
+      }
+      rect.addEventListener("mouseenter", show);
+      rect.addEventListener("focus", show);
+      rect.addEventListener("click", show);
+      rect.addEventListener("mouseleave", hide);
+      rect.addEventListener("blur", hide);
+      rect.addEventListener("keydown", function (event) {
+        if (event.key === "Escape") hide();
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          show();
+        }
+      });
+    });
+    Array.prototype.forEach.call(reportSurface.querySelectorAll(".chart-tools button"), function (button) {
+      button.addEventListener("click", function () {
+        var id = button.parentElement.getAttribute("data-tools");
+        var info = activeCharts[id];
+        if (!info) return;
+        var peak = info.slots.findIndex(function (slot) { return slot.isPeak; });
+        var current = Number.isInteger(info.selected) ? info.selected : Math.max(0, peak);
+        var index = Math.min(11, Math.max(0, current + Number(button.getAttribute("data-step"))));
+        var target = reportSurface.querySelector('[data-chart="' + id + '"][data-slot="' + index + '"]');
+        if (target) target.dispatchEvent(new Event("click"));
+      });
+    });
+  }
+
+  /* ---------- evidence report ---------- */
 
   var reportStartUtc = null;
 
@@ -470,50 +705,22 @@
     ]).join("\n");
   }
 
+  /** HTML copy of the summary: identical text, but the attribution is a link. */
+  function buildSummaryHtml(data, meta, summaryText) {
+    var attribution = data.attribution || { text: COPY.attributionText, url: ATTRIBUTION_URL };
+    var line = "Attribution: " + attribution.text + " (" + attribution.url + ")";
+    var linked = 'Attribution: <a href="' + escapeHtml(safeUrl(attribution.url)) + '">' + escapeHtml(attribution.text) + "</a> (" + escapeHtml(attribution.url) + ")";
+    return escapeHtml(summaryText).replace(escapeHtml(line), function () { return linked; });
+  }
+
   function poolTag(pool, thresholdUsd, status) {
-    if (pool.outcome === "error") return '<span class="tag tag-error">Source fetch failed</span>';
-    if (pool.outcome !== "ok") return '<span class="tag tag-limited">Insufficient candles (' + pool.candleCount + "/3 min)</span>";
+    if (pool.outcome === "error") return '<span class="tag tag-none">Data unavailable (' + escapeHtml(pool.errorCode) + ")</span>";
+    if (pool.outcome !== "ok") return '<span class="tag tag-limited">Too few records (' + pool.candleCount + "/3 min)</span>";
     if (pool.thresholdReached) {
-      var exact = pool.highestHighUsd !== null && Math.abs(pool.highestHighUsd - thresholdUsd) < 1e-12;
       var cls = status === "observed_single_pool" ? "tag-single" : "tag-multi";
-      return '<span class="tag ' + cls + '">' + (exact ? "Met threshold (exact match)" : "Met threshold") + "</span>";
+      return '<span class="tag ' + cls + '">Reached the price</span>';
     }
-    return '<span class="tag tag-none">Below threshold</span>';
-  }
-
-  function diffText(pool, thresholdUsd) {
-    if (pool.outcome === "error" || pool.highestHighUsd === null) return "N/A";
-    var pct = ((pool.highestHighUsd - thresholdUsd) / thresholdUsd) * 100;
-    if (Math.abs(pct) < 1e-9) return "0.00% (exact match)";
-    return (pct > 0 ? "+" : "") + pct.toFixed(2) + "% vs threshold";
-  }
-
-  function renderPoolCard(pool, index, data, tone) {
-    var failed = pool.outcome === "error";
-    var body = failed
-      ? '<div class="pool-error-note">Candle request failed for this pool after the sample was formed. This pool is excluded from threshold counts and triggers Limited evidence.</div>'
-      : '<div class="pool-metrics">' +
-        '<div class="metric-box"><div class="metric-label">Observed high (USD)</div><div class="metric-value metric-value-lg">' + formatUsd(pool.highestHighUsd) + '</div><div class="metric-sub">' + escapeHtml(diffText(pool, data.thresholdUsd)) + "</div></div>" +
-        '<div class="metric-box"><div class="metric-label">Peak candle (UTC)</div><div class="metric-value">' + escapeHtml(formatUtcShort(pool.highestHighAtUtc)) + '</div><div class="metric-sub">5-minute interval start</div></div>' +
-        '<div class="metric-box"><div class="metric-label">Valid 5m candles</div><div class="metric-value">' + pool.candleCount + ' / 12</div><div class="metric-sub">' + (pool.outcome === "ok" ? "Meets 3-candle MVP rule" : "Below 3-candle minimum") + "</div></div>" +
-        '<div class="metric-box"><div class="metric-label">Reserve at fetch</div><div class="metric-value">n/a</div><div class="metric-sub">Selects sample only</div></div>' +
-        "</div>" +
-        '<div class="candle-strip"><div class="candle-strip-head"><span>12 five-minute slots (empty slots not interpolated)</span><span class="mono">Dashed line: ' + formatUsd(data.thresholdUsd) + "</span></div>" +
-        renderCandleSvg(pool, data.thresholdUsd, tone) +
-        "</div>";
-
-    return (
-      '<article class="pool-card ' + (failed ? "pool-card-failed" : "") + '">' +
-      '<div class="pool-header"><div class="pool-title-wrap">' +
-      '<div class="pool-rank">Sampled pool #' + (index + 1) + "</div>" +
-      '<h4 class="pool-name">' + escapeHtml(cleanText(pool.dex, 32, "unknown")) + " (" + escapeHtml(cleanText(pool.name, 64, cleanText(pool.address, 44, "unknown pool"))) + ")</h4>" +
-      '<p class="pool-subline mono">' + escapeHtml(pool.address) + "</p>" +
-      "</div>" + poolTag(pool, data.thresholdUsd, data.status) + "</div>" +
-      body +
-      '<div class="pool-footer"><span>Pool address: <span class="mono">' + escapeHtml(truncateAddress(pool.address)) + "</span></span>" +
-      '<a href="' + escapeHtml(pool.poolUrl) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(COPY.openPoolLink) + "</a></div>" +
-      "</article>"
-    );
+    return '<span class="tag tag-none">Below the price</span>';
   }
 
   function sourceListHtml(data) {
@@ -527,25 +734,59 @@
         url = s.url;
       } else if (s.name === "coingecko_pools" || s.name === "coingecko_ohlcv") {
         label = "CoinGecko Onchain API: Solana pools and 5-minute OHLCV";
-        url = "https://www.coingecko.com/en/api";
+        url = ATTRIBUTION_URL;
       } else if (s.name === "geckoterminal_pools" || s.name === "geckoterminal_ohlcv") {
         label = "GeckoTerminal public API: Solana pools and 5-minute OHLCV";
         url = "https://www.geckoterminal.com/solana";
       }
       if (!label || seen[label]) return;
       seen[label] = true;
-      items.push('<li><a href="' + escapeHtml(url) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(label) + "</a> <span class=\"source-meta\">(" + escapeHtml(s.name) + ", HTTP " + escapeHtml(s.status === null ? "n/a" : s.status) + ")</span></li>");
+      items.push('<li><a href="' + escapeHtml(url) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(label) + '</a> <span class="mono section-meta">(' + escapeHtml(s.name) + ", HTTP " + escapeHtml(s.status === null ? "n/a" : s.status) + ")</span></li>");
     });
-    return '<ul class="sources-group">' + items.join("") + "</ul>";
+    return '<ul class="sources-list">' + items.join("") + "</ul>";
+  }
+
+  /** One pool: its chart, a short context line, and the details behind a disclosure. */
+  function renderPoolBlock(pool, index, data, meta, badgeHtml) {
+    var chartId = "pool-chart-" + index;
+    var poolName = escapeHtml(cleanText(pool.dex, 32, "unknown")) + " (" + escapeHtml(cleanText(pool.name, 64, cleanText(pool.address, 44, "unknown pool"))) + ")";
+    var detail;
+    if (pool.outcome === "error") {
+      detail = '<div class="pool-error-box"><strong>Excluded from threshold evaluation:</strong> the candle fetch returned <code>' + escapeHtml(pool.errorCode) + "</code>. Other sampled pools are still shown transparently.</div>";
+    } else {
+      var d = diffPct(pool.highestHighUsd, data.thresholdUsd);
+      detail =
+        '<div class="metrics-4">' +
+        '<div class="metric-card"><div class="metric-label">Observed high (USD)</div><div class="metric-value mono">' + escapeHtml(formatUsd(pool.highestHighUsd)) + '</div><div class="metric-sub ' + (d.tone === "neg" ? "delta-neg" : "delta-pos") + '">' + escapeHtml(d.text) + "</div></div>" +
+        '<div class="metric-card"><div class="metric-label">Peak candle (UTC)</div><div class="metric-value mono">' + escapeHtml(formatUtcShort(pool.highestHighAtUtc)) + '</div><div class="metric-sub">5-minute interval start</div></div>' +
+        '<div class="metric-card"><div class="metric-label">Valid 5m candles</div><div class="metric-value mono">' + pool.candleCount + ' / 12</div><div class="metric-sub">' + (pool.candleCount >= 3 ? "Meets 3-candle rule" : "Below 3-candle minimum") + "</div></div>" +
+        '<div class="metric-card"><div class="metric-label">Reserve at fetch</div><div class="metric-value mono">n/a</div><div class="metric-sub">Selects sample only</div></div>' +
+        "</div>";
+    }
+    var plot = pool.outcome === "ok" ? renderCandleSvg(pool, data.thresholdUsd, chartId) : "";
+    return '<p class="pool-context"><strong>' + poolName + "</strong> <span>Pool " + (index + 1) + " of " + data.pools.length + "</span>" + badgeHtml + "</p>" +
+      plot +
+      '<details class="pool-details technical-details"><summary>' + escapeHtml(COPY.poolDetails) + "</summary>" +
+      "<p>" + escapeHtml(COPY.poolAddress) + ' <span class="mono">' + escapeHtml(pool.address) + "</span></p>" +
+      detail +
+      '<div class="pool-footer"><a href="' + escapeHtml(pool.poolUrl) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(COPY.openPoolLink) + "</a></div>" +
+      "</details>";
   }
 
   function renderEvidenceReport(data) {
+    activeCharts = {};
     reportSurface.setAttribute("aria-busy", "false");
     reportStartUtc = data.startUtc;
     var meta = VERDICTS[data.status] || VERDICTS.limited_evidence;
     var evaluable = data.pools.filter(function (p) { return p.outcome === "ok"; });
     var met = evaluable.filter(function (p) { return p.thresholdReached === true; });
+    var bestHigh = null;
+    evaluable.forEach(function (p) {
+      if (p.highestHighUsd !== null && (bestHigh === null || p.highestHighUsd > bestHigh)) bestHigh = p.highestHighUsd;
+    });
+    var bestDiff = diffPct(bestHigh, data.thresholdUsd);
     var summaryText = buildSummaryText(data, meta);
+    var summaryHtml = buildSummaryHtml(data, meta, summaryText);
     var attribution = data.attribution || { text: COPY.attributionText, url: ATTRIBUTION_URL };
 
     var warningsHtml = data.warnings && data.warnings.length
@@ -553,74 +794,94 @@
         data.warnings.map(function (w) { return "<li>" + escapeHtml(warningText(w)) + "</li>"; }).filter(function (li) { return li !== "<li></li>"; }).join("") + "</ul></div>"
       : "";
 
-    var poolsHtml = data.pools.length
-      ? data.pools.map(function (p, i) { return renderPoolCard(p, i, data, meta.tone); }).join("")
-      : '<p class="no-pools-note">' + escapeHtml(COPY.noPoolsNote) + "</p>";
+    var featuredIndex = -1;
+    data.pools.forEach(function (p, i) { if (featuredIndex < 0 && p.outcome === "ok" && p.highestHighUsd === bestHigh) featuredIndex = i; });
+    if (featuredIndex < 0) featuredIndex = 0;
 
-    var iconMap = {
-      multi: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/><path d="M22 10l-8.5 8.5L11 16"/></svg>',
-      single: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><path d="M12 16h.01"/></svg>',
-      none: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12h8"/></svg>',
-      limited: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>',
-    };
+    var featuredHtml = "";
+    var othersHtml = "";
+    data.pools.forEach(function (p, i) {
+      var badge = poolTag(p, data.thresholdUsd, data.status);
+      if (i === featuredIndex) {
+        featuredHtml = '<article class="pool-card">' + renderPoolBlock(p, i, data, meta, badge) + "</article>";
+      } else {
+        var title = escapeHtml(cleanText(p.dex, 32, "unknown")) + " (" + escapeHtml(cleanText(p.name, 64, cleanText(p.address, 44, "unknown pool"))) + ")";
+        othersHtml += '<details class="extra-pool" data-pool="' + i + '"><summary><span class="extra-pool-title">' + title + "</span> " + badge + "</summary>" + renderPoolBlock(p, i, data, meta, "") + "</details>";
+      }
+    });
+    if (data.pools.length === 0) featuredHtml = '<p class="no-pools-note">' + escapeHtml(COPY.noPoolsNote) + "</p>";
 
     reportSurface.innerHTML =
-      '<div class="verdict-banner verdict-' + escapeHtml(meta.tone) + '">' +
-      '<div class="verdict-head"><div class="verdict-title-row">' + iconMap[meta.tone] + '<h2 class="verdict-title">' + escapeHtml(meta.title) + "</h2></div>" +
-      '<span class="verdict-count">' + escapeHtml(met.length + " of " + evaluable.length + " evaluable pools met threshold") + "</span></div>" +
+      '<div class="evidence-grid">' +
+      '<div class="verdict-pane verdict-' + escapeHtml(meta.tone) + '">' +
+      '<div class="verdict-emblem">' + VERDICT_ICONS[meta.tone] + "</div>" +
+      '<h2 class="verdict-title">' + escapeHtml(meta.title) + "</h2>" +
       '<p class="verdict-summary">' + escapeHtml(meta.summary) + "</p>" +
-      '<p class="verdict-caveat">' + escapeHtml(COPY.scopeDisclaimer) + "</p>" +
+      '<div class="verdict-kpi-group">' +
+      '<div class="verdict-kpi"><span class="verdict-kpi-label">' + escapeHtml(COPY.kpiClaim) + '</span><strong class="verdict-kpi-val">' + escapeHtml(formatUsd(data.thresholdUsd)) + "</strong></div>" +
+      '<div class="verdict-kpi"><span class="verdict-kpi-label">' + escapeHtml(COPY.kpiHighest) + '</span><strong class="verdict-kpi-val">' + escapeHtml(formatUsd(bestHigh)) + "</strong></div>" +
       "</div>" +
-      warningsHtml +
+      '<p class="verdict-scope">' + escapeHtml(COPY.scopeNote) + "</p>" +
       '<div class="report-actions">' +
-      '<button type="button" class="btn btn-primary" id="copy-summary-btn"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>' + escapeHtml(COPY.copyBtn) + "</button>" +
-      '<button type="button" class="btn btn-secondary" id="toggle-preview-btn" aria-expanded="false" aria-controls="copy-preview-box">' + escapeHtml(COPY.previewCopyBtn) + "</button>" +
-      "</div>" +
-      '<div id="copy-preview-box" class="copy-preview hidden"><p class="copy-preview-label">' + escapeHtml(COPY.copyPreviewLabel) + '</p><pre id="copy-preview-pre">' + escapeHtml(summaryText) + "</pre></div>" +
-
-      '<section class="section-divider" aria-labelledby="mint-id-heading"><div class="section-head">' +
-      '<h3 id="mint-id-heading" class="section-title">' + escapeHtml(COPY.mintSectionTitle) + "</h3>" +
-      '<a href="' + escapeHtml(data.mintVerification.explorerUrl) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(COPY.explorerLink) + "</a></div>" +
-      '<div class="mint-address-row"><span class="mint-code">' + escapeHtml(data.mint) + '</span><button type="button" class="btn btn-secondary btn-small" id="copy-mint-btn">' + escapeHtml(COPY.copyMintBtn) + "</button></div>" +
-      '<div class="meta-grid">' +
-      '<div class="meta-cell"><div class="meta-key">Program owner</div><div class="meta-val">' + escapeHtml(programLabel(data.mintVerification.tokenProgram)) + "</div></div>" +
-      '<div class="meta-cell"><div class="meta-key">Decimals</div><div class="meta-val mono">' + escapeHtml(data.mintVerification.decimals === null ? "n/a" : data.mintVerification.decimals) + "</div></div>" +
-      '<div class="meta-cell"><div class="meta-key">RPC slot (finalized)</div><div class="meta-val mono">' + escapeHtml(Number(data.rpcSlot).toLocaleString("en-US")) + "</div></div>" +
+      '<button type="button" class="btn btn-secondary" id="copy-summary-btn">' + escapeHtml(COPY.copyBtn) + "</button>" +
+      '<button type="button" class="btn btn-quiet" id="toggle-preview-btn" aria-controls="summary-preview" aria-expanded="false">' + escapeHtml(COPY.previewCopyBtn) + "</button>" +
+      '<span class="copy-feedback" id="copy-feedback" role="status"></span>' +
+      "</div></div>" +
+      '<section class="chart-pane" aria-labelledby="pools-heading">' +
+      '<h3 id="pools-heading" class="section-title">' + escapeHtml(COPY.chartTitle) + "</h3>" +
+      '<p class="chart-explainer">' + escapeHtml(COPY.chartExplainer) + "</p>" +
+      featuredHtml +
+      "</section></div>" +
+      '<pre id="summary-preview" class="summary-preview hidden">' + summaryHtml + "</pre>" +
+      (othersHtml ? '<details class="other-pools technical-details"><summary>' + escapeHtml(COPY.otherPools) + "</summary>" + othersHtml + "</details>" : "") +
+      '<details class="technical-details evidence-details"><summary>' + escapeHtml(COPY.technicalDetails) + "</summary>" +
+      '<p class="method-note">' + escapeHtml(COPY.technicalScope) + "</p>" +
+      '<p class="method-note">' + met.length + " of " + evaluable.length + " evaluable pools met the threshold. Highest observed price change: " + escapeHtml(bestDiff.text) + ".</p>" +
+      '<p class="method-note">' + escapeHtml(COPY.technicalPools) + "</p>" +
+      warningsHtml +
+      '<section class="report-section" aria-labelledby="mint-sec-title">' +
+      '<div class="section-head"><h3 id="mint-sec-title" class="section-title">' + escapeHtml(COPY.mintSectionTitle) + '</h3><a href="' + escapeHtml(data.mintVerification.explorerUrl) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(COPY.explorerLink) + "</a></div>" +
+      '<div class="mint-bar"><span class="mint-code mono">' + escapeHtml(data.mint) + '</span><button type="button" class="btn btn-secondary" id="copy-mint-btn">' + escapeHtml(COPY.copyMintBtn) + "</button></div>" +
+      '<div class="metrics-3">' +
+      '<div class="metric-card"><div class="metric-label">Program owner</div><div class="metric-value">' + escapeHtml(programLabel(data.mintVerification.tokenProgram)) + "</div></div>" +
+      '<div class="metric-card"><div class="metric-label">Decimals</div><div class="metric-value mono">' + escapeHtml(data.mintVerification.decimals === null ? "n/a" : data.mintVerification.decimals) + "</div></div>" +
+      '<div class="metric-card"><div class="metric-label">RPC slot (finalized)</div><div class="metric-value mono">' + escapeHtml(Number(data.rpcSlot).toLocaleString("en-US")) + "</div></div>" +
       "</div></section>" +
-
-      '<section class="section-divider" aria-labelledby="params-heading"><div class="section-head">' +
-      '<h3 id="params-heading" class="section-title">' + escapeHtml(COPY.paramsSectionTitle) + "</h3></div>" +
-      '<div class="meta-grid">' +
-      '<div class="meta-cell"><div class="meta-key">Closed 60m window (UTC)</div><div class="meta-val mono">' + escapeHtml(formatWindow(data.startUtc, data.endUtc)) + "</div></div>" +
-      '<div class="meta-cell"><div class="meta-key">Claimed threshold</div><div class="meta-val mono">' + escapeHtml(formatUsd(data.thresholdUsd)) + "</div></div>" +
-      '<div class="meta-cell"><div class="meta-key">Observed at (UTC)</div><div class="meta-val mono">' + escapeHtml(formatUtcSeconds(data.observedAtUtc)) + "</div></div>" +
+      '<section class="report-section" aria-labelledby="params-sec-title">' +
+      '<div class="section-head"><h3 id="params-sec-title" class="section-title">' + escapeHtml(COPY.paramsSectionTitle) + '</h3><span class="section-meta">Closed [start, end)</span></div>' +
+      '<div class="metrics-3">' +
+      '<div class="metric-card"><div class="metric-label">Closed 60m window (UTC)</div><div class="metric-value mono">' + escapeHtml(formatWindow(data.startUtc, data.endUtc)) + "</div></div>" +
+      '<div class="metric-card"><div class="metric-label">Claimed threshold</div><div class="metric-value mono">' + escapeHtml(formatUsd(data.thresholdUsd)) + "</div></div>" +
+      '<div class="metric-card"><div class="metric-label">Observed at (UTC)</div><div class="metric-value mono">' + escapeHtml(formatUtcSeconds(data.observedAtUtc)) + "</div></div>" +
       "</div></section>" +
-
-      '<section class="section-divider" aria-labelledby="pools-heading"><div class="section-head">' +
-      '<h3 id="pools-heading" class="section-title">' + escapeHtml(COPY.poolsSectionTitle) + " (" + data.pools.length + ")</h3>" +
-      '<p class="section-note">' + escapeHtml(COPY.poolsSectionNote) + "</p></div>" +
-      '<div class="pool-list">' + poolsHtml + "</div></section>" +
-
-      '<section class="section-divider" aria-labelledby="sources-heading"><div class="section-head">' +
-      '<h3 id="sources-heading" class="section-title">' + escapeHtml(COPY.sourcesTitle) + "</h3></div>" +
+      '<section class="report-section" aria-labelledby="sources-sec-title">' +
+      '<div class="section-head"><h3 id="sources-sec-title" class="section-title">' + escapeHtml(COPY.sourcesTitle) + "</h3></div>" +
       sourceListHtml(data) +
-      '<p class="method-text">' + escapeHtml(COPY.methodSummary) + "</p></section>" +
-
-      '<div class="attribution-bar"><span class="attribution-text">Pool and 5-minute OHLCV candle source</span>' +
-      '<a class="attribution-link" href="' + escapeHtml(attribution.url || ATTRIBUTION_URL) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(attribution.text || COPY.attributionText) + "</a></div>";
+      '<p class="method-note">' + escapeHtml(data.method) + "</p>" +
+      '<div class="attribution-card"><span>' + escapeHtml(COPY.attributionLead) + "</span>" +
+      '<a class="attribution-link" href="' + escapeHtml(safeUrl(attribution.url)) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(attribution.text || COPY.attributionText) + "</a></div>" +
+      "</section></details>";
 
     var copySummaryBtn = document.getElementById("copy-summary-btn");
     var togglePreviewBtn = document.getElementById("toggle-preview-btn");
-    var copyPreviewBox = document.getElementById("copy-preview-box");
+    var copyPreviewBox = document.getElementById("summary-preview");
+    var copyFeedback = document.getElementById("copy-feedback");
     var copyMintBtn = document.getElementById("copy-mint-btn");
 
     copySummaryBtn.addEventListener("click", function () {
-      copyToClipboard(summaryText, function () {
+      copyToClipboard(summaryText, summaryHtml, function () {
         copySummaryBtn.textContent = COPY.copiedBtn;
-        announce("Evidence summary copied to clipboard, including CoinGecko API attribution.");
+        if (copyFeedback) copyFeedback.textContent = COPY.copyFeedback;
+        announce("Summary copied to clipboard, including CoinGecko API attribution.");
         window.setTimeout(function () {
-          if (copySummaryBtn) copySummaryBtn.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>' + escapeHtml(COPY.copyBtn);
-        }, 2200);
+          copySummaryBtn.textContent = COPY.copyBtn;
+          if (copyFeedback) copyFeedback.textContent = "";
+        }, 2400);
+      }, function () {
+        copyPreviewBox.classList.remove("hidden");
+        togglePreviewBtn.setAttribute("aria-expanded", "true");
+        togglePreviewBtn.textContent = COPY.hideCopyBtn;
+        if (copyFeedback) copyFeedback.textContent = COPY.copyFallback;
       });
     });
 
@@ -631,35 +892,41 @@
     });
 
     copyMintBtn.addEventListener("click", function () {
-      copyToClipboard(data.mint, function () {
-        copyMintBtn.textContent = COPY.copiedMintBtn;
+      copyToClipboard(data.mint, null, function () {
+        copyMintBtn.textContent = COPY.copiedBtn;
         announce("Solana mint address copied.");
         window.setTimeout(function () {
           copyMintBtn.textContent = COPY.copyMintBtn;
         }, 1800);
+      }, function () {
+        copyMintBtn.textContent = "Copy unavailable";
       });
     });
 
-    announce("Evidence report ready: " + meta.title + ".");
+    bindChartTooltips();
+    announce("Report ready: " + meta.title + ".");
   }
 
-  /* ---------- keadaan error ---------- */
+  /* ---------- error states ---------- */
 
   function renderErrorState(code, title, body, details, primaryActionLabel, onPrimaryAction, errorCode) {
+    activeCharts = {};
     reportSurface.setAttribute("aria-busy", "false");
     var detailsHtml = details && details.length
       ? '<ul class="error-details">' + details.map(function (d) { return "<li>" + escapeHtml(d) + "</li>"; }).join("") + "</ul>"
       : "";
     reportSurface.innerHTML =
-      '<div class="error-card" role="alert" data-error-code="' + escapeHtml(errorCode || String(code)) + '">' +
-      '<span class="error-code">HTTP ' + escapeHtml(code) + "</span>" +
-      '<h2 class="error-title">' + escapeHtml(title) + "</h2>" +
-      '<p class="error-body">' + escapeHtml(body) + "</p>" +
+      '<div class="error-surface" role="alert" data-error-code="' + escapeHtml(errorCode || String(code)) + '">' +
+      '<h2>' + escapeHtml(title) + "</h2>" +
+      '<p>' + escapeHtml(body) + "</p>" +
       detailsHtml +
       '<div class="error-actions">' +
       '<button type="button" class="btn btn-primary" id="err-primary-btn">' + escapeHtml(primaryActionLabel) + "</button>" +
       '<button type="button" class="btn btn-secondary" id="err-example-btn">' + escapeHtml(COPY.errorExampleBtn) + "</button>" +
-      "</div></div>";
+      "</div>" +
+      '<details class="technical-details"><summary>' + escapeHtml(COPY.errorDetails) + "</summary>" +
+      "<p>HTTP " + escapeHtml(code) + (errorCode ? " / " + escapeHtml(errorCode) : "") + "</p></details>" +
+      "</div>";
     document.getElementById("err-primary-btn").addEventListener("click", onPrimaryAction);
     document.getElementById("err-example-btn").addEventListener("click", function () {
       loadExample(EXAMPLES[0].key);
@@ -679,61 +946,80 @@
     var retry = function () {
       submitClaim();
     };
-    var editMint = function () {
-      mintInput.focus();
-      mintInput.select();
-    };
     if (status === 400) {
-      renderErrorState(400, "Check your claim parameters", errorText(err.code, "The request could not be processed because one or more input parameters failed validation."), details, COPY.backToFormBtn, function () {
+      renderErrorState(400, "Check the highlighted fields", errorText(err.code), details, COPY.backToFormBtn, function () {
         formErrorSummary.focus();
       }, err.code);
       return;
     }
     if (status === 404) {
-      renderErrorState(404, "Solana token mint not found", errorText(err.code, ERROR_TEXT.MINT_NOT_FOUND), ["Verify the Base58 mint address (not a pool address or wallet address) and try again."], COPY.editMintBtn, editMint, err.code);
+      renderErrorState(404, "Token address not found", errorText(err.code), ["Check that you pasted the token’s own Solana address."], COPY.editMintBtn, function () {
+        mintInput.focus();
+        mintInput.select();
+      }, err.code);
       return;
     }
     if (status === 429) {
-      var wait = err.retryAfterSec ? "Try again in about " + err.retryAfterSec + " seconds." : "Wait a few seconds before trying again.";
-      renderErrorState(429, "Too many requests right now", errorText(err.code, ERROR_TEXT.RATE_LIMITED) + " " + wait, ["Successful responses are cached for 5 minutes per parameter set to conserve API quota."], COPY.retryBtn, retry, err.code);
+      var wait = err.retryAfterSec ? "Wait " + err.retryAfterSec + " seconds before trying again." : "Wait a moment and try again.";
+      renderErrorState(429, "Wait a moment and try again", errorText(err.code) + " " + wait, [], COPY.retryBtn, retry, err.code);
       return;
     }
     if (status === 503) {
-      renderErrorState(503, "Verification source temporarily unavailable", errorText(err.code, ERROR_TEXT.UPSTREAM_UNAVAILABLE) + " Raw vendor details are withheld.", ["Retry in a moment, or inspect a timestamped curated example while upstream services recover."], COPY.retryBtn, retry, err.code);
+      renderErrorState(503, "Price data is temporarily unavailable", errorText(err.code), ["Try again in a moment, or load a saved example."], COPY.retryBtn, retry, err.code);
       return;
     }
-    renderErrorState(status, "Request failed", "The verification could not be completed. Please try again.", [], COPY.retryBtn, retry, err.code);
+    renderErrorState(status, "The check could not be completed", "Please try again.", [], COPY.retryBtn, retry, err.code);
   }
 
   /* ---------- clipboard ---------- */
 
-  function copyToClipboard(text, onSuccess) {
+  /**
+   * Copy the summary. When the Clipboard API accepts HTML the source link travels with the text;
+   * otherwise the plain text is copied, and a blocked clipboard reveals the selectable preview.
+   */
+  function copyToClipboard(text, html, onSuccess, onFailure) {
+    var fail = function () {
+      fallbackCopy(text, onSuccess, onFailure);
+    };
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(onSuccess).catch(function () {
-        fallbackCopy(text, onSuccess);
-      });
-    } else {
-      fallbackCopy(text, onSuccess);
+      if (html && navigator.clipboard.write && typeof window.ClipboardItem === "function") {
+        navigator.clipboard
+          .write([new window.ClipboardItem({
+            "text/plain": new Blob([text], { type: "text/plain" }),
+            "text/html": new Blob(["<pre>" + html + "</pre>"], { type: "text/html" }),
+          })])
+          .then(onSuccess)
+          .catch(function () {
+            navigator.clipboard.writeText(text).then(onSuccess).catch(fail);
+          });
+        return;
+      }
+      navigator.clipboard.writeText(text).then(onSuccess).catch(fail);
+      return;
     }
+    fail();
   }
 
-  function fallbackCopy(text, onSuccess) {
+  function fallbackCopy(text, onSuccess, onFailure) {
     var ta = document.createElement("textarea");
     ta.value = text;
     ta.setAttribute("readonly", "");
-    ta.style.position = "fixed";
-    ta.style.opacity = "0";
+    ta.className = "clipboard-proxy";
     document.body.appendChild(ta);
     ta.select();
+    var copied = false;
     try {
-      document.execCommand("copy");
-      onSuccess();
+      copied = document.execCommand("copy");
+    } catch (err) {
+      copied = false;
     } finally {
       document.body.removeChild(ta);
     }
+    if (copied) onSuccess();
+    else if (onFailure) onFailure();
   }
 
-  /* ---------- alur permintaan ---------- */
+  /* ---------- request flow ---------- */
 
   function submitClaim() {
     clearTimers();
@@ -747,8 +1033,7 @@
     var start = dateInput.value + "T" + hourInput.value + ":" + minuteInput.value + ":00Z";
     var threshold = thresholdInput.value.trim();
     var serial = ++requestSerial;
-    renderLoadingState(mint);
-    advanceLoadingSteps();
+    renderLoadingState();
     var qs = new URLSearchParams({ mint: mint, start: start, thresholdUsd: threshold });
     fetch("/api/claims?" + qs.toString(), { headers: { accept: "application/json" } })
       .then(function (res) {
@@ -758,7 +1043,6 @@
       })
       .then(function (result) {
         if (serial !== requestSerial) return;
-        clearTimers();
         if (result.status === 200) {
           renderEvidenceReport(result.body);
         } else {
@@ -767,8 +1051,7 @@
       })
       .catch(function () {
         if (serial !== requestSerial) return;
-        clearTimers();
-        renderErrorState(503, "Verification source temporarily unavailable", "The app server could not be reached. Check that it is running and try again.", [], COPY.retryBtn, submitClaim, "NETWORK");
+        renderErrorState(503, "Price data is temporarily unavailable", errorText("NETWORK"), [], COPY.retryBtn, submitClaim, "NETWORK");
       });
   }
 
@@ -778,8 +1061,7 @@
     clearTimers();
     setExampleActive(key);
     applyForm(entry);
-    renderLoadingState(entry.mint);
-    advanceLoadingSteps();
+    renderLoadingState();
     setExampleBusy(key, true);
     var serial = ++requestSerial;
     fetch("/api/examples?key=" + encodeURIComponent(key), { headers: { accept: "application/json" } })
@@ -791,7 +1073,6 @@
       .then(function (result) {
         setExampleBusy(key, false);
         if (serial !== requestSerial) return;
-        clearTimers();
         if (result.status === 200 && result.body.result) {
           renderEvidenceReport(result.body.result);
         } else if (result.status === 200 && result.body.error) {
@@ -800,14 +1081,13 @@
         } else if (result.body && result.body.error) {
           renderApiError(result.status, result.body);
         } else {
-          renderErrorState(503, "Verification source temporarily unavailable", "The curated example could not be replayed right now.", [], COPY.retryBtn, function () { loadExample(key); }, "EXAMPLE");
+          renderErrorState(503, "Price data is temporarily unavailable", errorText("UPSTREAM_UNAVAILABLE"), [], COPY.retryBtn, function () { loadExample(key); }, "EXAMPLE");
         }
       })
       .catch(function () {
         setExampleBusy(key, false);
         if (serial !== requestSerial) return;
-        clearTimers();
-        renderErrorState(503, "Verification source temporarily unavailable", "The app server could not be reached. Check that it is running and try again.", [], COPY.retryBtn, function () { loadExample(key); }, "NETWORK");
+        renderErrorState(503, "Price data is temporarily unavailable", errorText("NETWORK"), [], COPY.retryBtn, function () { loadExample(key); }, "NETWORK");
       });
   }
 
@@ -826,6 +1106,8 @@
   }
 
   /* ---------- inisialisasi ---------- */
+
+  applyTheme(readStoredTheme() || document.documentElement.getAttribute("data-theme") || "dark");
 
   claimForm.addEventListener("submit", function (event) {
     event.preventDefault();
@@ -846,7 +1128,7 @@
 
   updateWindowPreview();
 
-  /* ---------- mode review keadaan (?review=...) ---------- */
+  /* ---------- review mode (?review=...) ---------- */
 
   if (DATA.review) {
     var bootReview = function () {
@@ -857,10 +1139,7 @@
         return;
       }
       if (state === "loading") {
-        var first = DATA.examples[0];
-        if (first) applyForm(first);
-        renderLoadingState(first ? first.mint : "");
-        advanceLoadingSteps();
+        renderLoadingState();
         return;
       }
       if (fixture) {
@@ -870,24 +1149,22 @@
       }
       if (state === "error_400") {
         renderClientErrors([
-          { field: "mint", message: "Enter a valid Solana Base58 mint address (32 to 44 characters)." },
-          { field: "start", message: "Historical inputs are limited to the last 30 days." },
-          { field: "thresholdUsd", message: "Enter a positive USD price threshold (e.g. 0.00420)." },
+          { field: "mint", message: "Paste a valid Solana token address (32 to 44 characters)." },
+          { field: "start", message: "Choose the date and start time in UTC." },
+          { field: "thresholdUsd", message: "Enter a price above zero, such as 0.0008." },
         ]);
         return;
       }
       if (state === "error_404") {
-        renderErrorState(404, "Solana token mint not found", "No SPL Token or Token-2022 mint account was found for this address on Solana mainnet.", ["Verify the Base58 mint address (not a pool address or wallet address) and try again."], COPY.editMintBtn, function () { mintInput.focus(); mintInput.select(); }, "MINT_NOT_FOUND");
+        renderErrorState(404, "Token address not found", errorText("MINT_NOT_FOUND"), ["Check that you pasted the token’s own Solana address."], COPY.editMintBtn, function () { mintInput.focus(); mintInput.select(); }, "MINT_NOT_FOUND");
         return;
       }
       if (state === "error_429") {
-        renderErrorState(429, "Too many requests right now", "The public request limit for Price Claim Replay has been reached. Wait a few seconds before trying again.", ["Successful responses are cached for 5 minutes per parameter set to conserve API quota."], COPY.retryBtn, function () { submitClaim(); }, "RATE_LIMITED");
+        renderErrorState(429, "Wait a moment and try again", errorText("RATE_LIMITED") + " Wait 18 seconds before trying again.", [], COPY.retryBtn, function () { submitClaim(); }, "RATE_LIMITED");
         return;
       }
-      renderErrorState(503, "Verification source temporarily unavailable", "Solana RPC mint verification or initial pool sampling could not be completed right now. Raw vendor details are withheld.", ["Retry in a moment, or inspect a timestamped curated example while upstream services recover."], COPY.retryBtn, function () { submitClaim(); }, "UPSTREAM_UNAVAILABLE");
+      renderErrorState(503, "Price data is temporarily unavailable", errorText("UPSTREAM_UNAVAILABLE"), ["Try again in a moment, or load a saved example."], COPY.retryBtn, function () { submitClaim(); }, "UPSTREAM_UNAVAILABLE");
     };
-    // Keep the empty skeleton visible briefly so the layout does not jump.
-
     window.setTimeout(bootReview, 0);
   }
 })();

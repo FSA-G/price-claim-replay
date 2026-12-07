@@ -40,8 +40,14 @@ function count(name: string, raw: string | undefined, fallback: number): number 
   return n;
 }
 
-/** Boolean from env: "1", "true", "yes", "on" (case-insensitive). */
-function bool(name: string, raw: string | undefined, fallback: boolean): boolean {
+/** Absolute https URL from env; anything else is rejected (security info finding I2). */
+function httpsUrl(name: string, raw: string | undefined, fallback: string): string {
+  const url = (raw ?? fallback).trim();
+  if (!/^https:\/\//i.test(url)) throw new Error(`Variabel ${name} harus URL https://, bukan "${raw}".`);
+  return url;
+}
+
+/** Boolean from env: "1", "true", "yes", "on" (case-insensitive). */function bool(name: string, raw: string | undefined, fallback: boolean): boolean {
   if (raw === undefined || raw.trim() === "") return fallback;
   const v = raw.trim().toLowerCase();
   if (["1", "true", "yes", "on"].includes(v)) return true;
@@ -77,7 +83,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     claimsCacheTtlMs: num("CLAIMS_CACHE_TTL_MS", env.CLAIMS_CACHE_TTL_MS, 5 * 60 * 1000),
     attribution: {
       text: (env.ATTRIBUTION_TEXT ?? "Data by Coingecko API").trim(),
-      url: (env.ATTRIBUTION_URL ?? "https://www.coingecko.com/en/api").trim(),
+      url: httpsUrl("ATTRIBUTION_URL", env.ATTRIBUTION_URL, "https://www.coingecko.com/en/api"),
     },
   };
 }

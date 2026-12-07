@@ -104,7 +104,7 @@ test("buildSlots: candle di luar jendela diabaikan", () => {
 
 test("buildReportView: verdict, coverage badge, unique sources, attribution in the copied text", () => {
   const view = buildReportView(response());
-  assert.equal(view.verdict.title, "Observed in one pool");
+  assert.equal(view.verdict.title, "Yes, one pool reached the price");
   assert.equal(view.countBadge, "1 of 1 evaluable pools met threshold");
   assert.equal(view.programLabel, "Token-2022");
   assert.equal(view.slotLabel, "Slot 478,553,614 (finalized)");
@@ -112,7 +112,7 @@ test("buildReportView: verdict, coverage badge, unique sources, attribution in t
   assert.equal(view.pools[0]!.pair, "MEME / SOL");
   assert.equal(view.sources.length, 2, "pool and ohlcv sources are merged");
   assert.match(view.summaryText, /Attribution: Data by Coingecko API \(https:\/\/www\.coingecko\.com\/en\/api\)/);
-  assert.match(view.summaryText, /Verdict: Observed in one pool \(1 of 1 evaluable pools reached threshold\)/);
+  assert.match(view.summaryText, /Verdict: Yes, one pool reached the price \(1 of 1 evaluable pools reached threshold\)/);
   assert.match(view.summaryText, /Solana RPC slot: 478,553,614 \(finalized\)/);
 });
 
@@ -124,7 +124,7 @@ test("buildReportView: nama pool vendor berbahaya tidak memalsukan baris Verdict
   const view = buildReportView(response({ pools: [evil] }));
   const verdictLines = view.summaryText.split("\n").filter((l) => l.startsWith("Verdict:"));
   assert.equal(verdictLines.length, 1, "hanya satu baris Verdict");
-  assert.equal(verdictLines[0], "Verdict: Observed in one pool (1 of 1 evaluable pools reached threshold)");
+  assert.equal(verdictLines[0], "Verdict: Yes, one pool reached the price (1 of 1 evaluable pools reached threshold)");
   assert.ok(!view.summaryText.includes("\u202E"), "bidi harus dibuang");
   // A name without "/" is mapped to the short address by pairLabel, so the pool row uses the address.
   assert.match(view.summaryText, /1\. ray dium \(58oQCh\.\.\.hLYQo2\):/);
@@ -137,7 +137,7 @@ test("buildReportView: nama pool vendor berbahaya tidak memalsukan baris Verdict
 
 test("buildReportView: a failed pool and thin coverage show as Limited evidence", () => {  const failed = poolResult({ address: POOL_B, outcome: "error", candleCount: 0, highestHighUsd: null, highestHighAtUtc: null, thresholdReached: null, errorCode: "RATE_LIMITED", candles: [] });
   const view = buildReportView(response({ status: "limited_evidence", limitedReason: "upstream_failure", pools: [poolResult(), failed], warnings: [{ code: "POOL_FETCH_FAILED" }] }));
-  assert.equal(view.verdict.title, "Limited evidence");
+  assert.equal(view.verdict.title, "There isn't enough data to tell");
   assert.equal(view.countBadge, "1 of 1 evaluable pools met threshold");
   assert.equal(view.pools[1]!.failed, true);
   assert.match(view.summaryText, /Source fetch failed \(excluded from evaluation\)/);

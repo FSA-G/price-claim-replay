@@ -1,4 +1,11 @@
-/** Price Claim Replay home page: structure follows WIREFRAME.md (10 states). */
+/**
+ * Price Claim Replay home page (Solana theme, design in desain/v4): one intro, a three-step form,
+ * and one result column.
+ *
+ * Dark mode is the default (`data-theme="dark"` on <html>); the header toggle switches to light.
+ * No inline styles and no external assets, so the strict CSP in server/static.ts keeps working.
+ * The prototype-only state switcher (.proto-bar) is intentionally absent; /states stays the QA route.
+ */
 import { COPY } from "./copy.js";
 import { escapeHtml, hidden, safeJson } from "./html.js";
 import { ICONS } from "./icons.js";
@@ -14,40 +21,61 @@ function option(value: string, label: string, selected = false): string {
   return `<option value="${value}"${selected ? " selected" : ""}>${label}</option>`;
 }
 
-/** Neutral example tag label (finding QA-note): the live result may differ. */
+/** One saved example: a button that loads it, plus the plain description underneath. */
 export function exampleButton(example: (typeof EXAMPLES)[number], index: number): string {
-  return `<button type="button" class="example-btn" data-example="${escapeHtml(example.key)}" aria-current="false">
-  <span class="example-top">
-    <span class="example-name">${index + 1}. ${escapeHtml(example.name)}</span>
+  const id = `example-${escapeHtml(example.key)}`;
+  return `<div class="example-case">
+  <button type="button" class="example-btn" data-example="${escapeHtml(example.key)}" aria-current="false" aria-labelledby="${id}-title" aria-describedby="${id}-desc">
+    <span class="example-top">
+      <span class="example-name" id="${id}-title">${escapeHtml(example.name)}</span>
+      <span class="example-claim-pill mono">$${escapeHtml(example.thresholdUsd)}</span>
+    </span>
+  </button>
+  <span class="example-desc" id="${id}-desc">${escapeHtml(example.description)}</span>
+  <span class="example-foot">
+    <span class="tag tag-neutral">${escapeHtml(COPY.exampleLiveTag)}</span>
+    <span class="mono">${escapeHtml(example.note)}</span>
   </span>
-  <span class="example-desc">${escapeHtml(example.description)}</span>
-  <span class="example-tag-line"><span class="tag tag-neutral">${escapeHtml(COPY.exampleLiveTag)}</span></span>
-  <span class="example-meta mono">${escapeHtml(example.note)}</span>
-</button>`;
+</div>`;
 }
 
-function verdictMetaForClient(): Record<string, { title: string; summary: string; tone: string }> {
-  const out: Record<string, { title: string; summary: string; tone: string }> = {};
+function verdictMetaForClient(): Record<string, { title: string; summary: string; tone: string; dynamicCount: boolean }> {
+  const out: Record<string, { title: string; summary: string; tone: string; dynamicCount: boolean }> = {};
   for (const [key, meta] of Object.entries(VERDICT_META)) {
-    out[key] = { title: meta.title, summary: meta.summary, tone: meta.tone };
+    out[key] = { title: meta.title, summary: meta.summary, tone: meta.tone, dynamicCount: meta.dynamicCount === true };
   }
   return out;
+}
+
+function emptyStateHtml(): string {
+  return `<div class="empty-state">
+        <h2 class="empty-heading">${escapeHtml(COPY.emptyHeading)}</h2>
+        <p class="empty-lead">${escapeHtml(COPY.emptyLead)}</p>
+        <a class="btn btn-secondary" href="#form-heading">${escapeHtml(COPY.emptyCta)}</a>
+        <details class="technical-details"><summary>${escapeHtml(COPY.emptyDetails)}</summary>
+          <p>${escapeHtml(COPY.emptyExplain)}</p>
+          <ul>
+            <li>${escapeHtml(VERDICT_META.observed_multi_pool.title)}</li>
+            <li>${escapeHtml(VERDICT_META.observed_single_pool.title)}</li>
+            <li>${escapeHtml(VERDICT_META.not_observed_in_sample.title)}</li>
+            <li>${escapeHtml(VERDICT_META.limited_evidence.title)}</li>
+          </ul>
+        </details>
+      </div>`;
 }
 
 export function renderHomePage(review: ReviewState | null = null): string {
   const fixture = review === null ? null : reviewFixture(review);
   const examplesHtml = EXAMPLES.map(exampleButton).join("\n");
-  const stepsHtml = COPY.emptySteps
-    .map(([title, desc]) => `<div class="step-item"><h3 class="step-title">${escapeHtml(title)}</h3><p class="step-desc">${escapeHtml(desc)}</p></div>`)
-    .join("");
 
   return `<!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="Verify intraday Solana token price claims against sampled CoinGecko pool candles and finalized Solana mainnet mint identity.">
-<title>${escapeHtml(COPY.appTitle)}: Solana Intraday Price Verification</title>
+<meta name="color-scheme" content="dark light">
+<meta name="description" content="Check an intraday Solana price claim against sampled pool candles before publishing.">
+<title>${escapeHtml(COPY.appTitle)}</title>
 <meta property="og:type" content="website">
 <meta property="og:title" content="${escapeHtml(COPY.appTitle)}">
 <meta property="og:description" content="Check Solana price claims against historical data.">
@@ -67,60 +95,61 @@ export function renderHomePage(review: ReviewState | null = null): string {
 
 <header class="site-header">
   <div class="header-inner">
-    <div class="brand">
-      <img class="brand-mark" src="/logo.svg" width="40" height="40" alt="">
-      <div class="brand-text">
-        <h1 class="brand-title">${escapeHtml(COPY.appTitle)}</h1>
-        <p class="brand-tagline">${escapeHtml(COPY.appTagline)}</p>
-      </div>
-    </div>
-    <div class="header-meta">
-      <span class="meta-pill">${ICONS.clock} ${escapeHtml(COPY.alignmentBadge)}</span>
-      <span class="meta-pill">${escapeHtml(COPY.modeBadge)}</span>
+    <a class="brand" href="#main-content">
+      <span class="brand-mark" aria-hidden="true">${ICONS.brand}</span>
+      <span class="brand-title">${escapeHtml(COPY.appTitle)}</span>
+    </a>
+    <div class="header-controls" aria-label="Theme settings">
+      <button type="button" class="theme-toggle" id="theme-toggle" aria-label="${escapeHtml(COPY.themeToggleAriaToLight)}" aria-pressed="false">
+        ${ICONS.sun}
+        <span id="theme-label">${escapeHtml(COPY.themeToggleToLight)}</span>
+      </button>
     </div>
   </div>
 </header>
 
-<main id="main-content" class="workbench">
-  <aside class="sidebar-col" aria-label="Claim input and examples">
-    <section class="panel" aria-labelledby="examples-heading">
-      <div class="panel-header">
-        <h2 id="examples-heading" class="panel-title">${escapeHtml(COPY.examplesTitle)}</h2>
-        <p class="panel-subtitle">${escapeHtml(COPY.examplesHint)}</p>
-      </div>
-      <div class="live-notice" role="note">
-        ${ICONS.info}
-        <span>Examples replay live data from the configured market source (CoinGecko or GeckoTerminal public). Numbers can differ from the descriptions if pool data changed since 7 Dec 2026.</span>
-      </div>
-      <div class="example-list" id="example-list">
-${examplesHtml}
-      </div>
-    </section>
+<main id="main-content" class="wrap">
+  <section class="intro" aria-labelledby="intro-title">
+    <div>
+      <h1 id="intro-title">${escapeHtml(COPY.introTitle)}</h1>
+      <p>${escapeHtml(COPY.introLead)}</p>
+    </div>
+    <div class="intro-links"><a href="#evidence">${escapeHtml(COPY.introLink)}</a></div>
+  </section>
 
-    <section class="panel" aria-labelledby="form-heading">
-      <div class="panel-header">
-        <h2 id="form-heading" class="panel-title">${escapeHtml(COPY.formTitle)}</h2>
-        <p class="panel-subtitle">${escapeHtml(COPY.formSubtitle)}</p>
-      </div>
-
-      <div id="form-error-summary" class="form-alert hidden" role="alert" tabindex="-1"></div>
-
-      <form id="claim-form" data-endpoint="/api/claims" novalidate>
-        <div class="field">
-          <label for="mint-input" class="field-label">${escapeHtml(COPY.mintLabel)}</label>
-          <input id="mint-input" name="mint" type="text" class="input input-mono" placeholder="${escapeHtml(COPY.mintPlaceholder)}" autocomplete="off" spellcheck="false" aria-describedby="mint-help mint-error" aria-invalid="false" />
-          <p id="mint-help" class="field-help">${escapeHtml(COPY.mintHelper)}</p>
-          <p id="mint-error" class="field-error hidden"></p>
+  <div class="workspace">
+    <section class="claim-controls" aria-label="Claim controls and examples">
+      <section class="panel control-panel" aria-labelledby="form-heading">
+        <div class="panel-header">
+          <h2 id="form-heading" class="panel-title">${escapeHtml(COPY.formTitle)}</h2>
+          <p class="panel-sub">${escapeHtml(COPY.formSubtitle)}</p>
         </div>
 
-        <div class="field">
-          <span class="field-label" id="window-group-label">${escapeHtml(COPY.windowLabel)}</span>
-          <div class="utc-grid" role="group" aria-labelledby="window-group-label">
-            <div>
-              <label for="date-input" class="sub-label">${escapeHtml(COPY.dateLabel)}</label>
-              <input id="date-input" name="startDate" type="date" class="input input-mono" aria-describedby="window-help window-error" aria-invalid="false" />
-            </div>
-            <div class="utc-time-row">
+        <details class="examples">
+          <summary id="examples-heading">${escapeHtml(COPY.examplesTitle)}</summary>
+          <p class="examples-notice">${escapeHtml(COPY.examplesNotice)}</p>
+          <div class="examples-list" id="example-list">
+${examplesHtml}
+          </div>
+        </details>
+
+        <form id="claim-form" data-endpoint="/api/claims" novalidate>
+          <div id="form-error-summary" class="form-error-summary hidden" role="alert" tabindex="-1"></div>
+
+          <div class="field">
+            <label for="mint-input" class="field-label"><span class="step-index" aria-hidden="true">1</span> ${escapeHtml(COPY.stepMint)}</label>
+            <input id="mint-input" name="mint" type="text" class="input input-mono" placeholder="${escapeHtml(COPY.mintPlaceholder)}" autocomplete="off" spellcheck="false" aria-describedby="mint-help mint-error" aria-invalid="false" />
+            <p id="mint-help" class="field-help">${escapeHtml(COPY.mintHelper)}</p>
+            <p id="mint-error" class="field-error hidden"></p>
+          </div>
+
+          <div class="field" role="group" aria-labelledby="time-step-label">
+            <div class="field-label" id="time-step-label"><span class="step-index" aria-hidden="true">2</span> ${escapeHtml(COPY.stepTime)}</div>
+            <div class="utc-grid">
+              <div>
+                <label for="date-input" class="sub-label">${escapeHtml(COPY.dateLabel)}</label>
+                <input id="date-input" name="startDate" type="date" class="input input-mono" aria-describedby="window-help window-error" aria-invalid="false" />
+              </div>
               <div>
                 <label for="hour-input" class="sub-label">${escapeHtml(COPY.hourLabel)}</label>
                 <select id="hour-input" name="startHour" class="select input-mono" aria-describedby="window-help window-error" aria-invalid="false">
@@ -134,55 +163,49 @@ ${MINUTE_OPTIONS.map((m) => option(m, m, m === "15")).join("")}
                 </select>
               </div>
             </div>
+            <div class="window-preview">
+              ${escapeHtml(COPY.windowPreviewPrefix)}
+              <strong id="window-preview-value" class="mono">Choose a date and start time in UTC</strong>
+            </div>
+            <p id="window-help" class="field-help">${escapeHtml(COPY.windowHelper)}</p>
+            <p id="window-error" class="field-error hidden"></p>
           </div>
-          <div class="window-preview" aria-live="polite">
-            <span>${escapeHtml(COPY.windowPreviewPrefix)}</span>
-            <strong id="window-preview-value">Select a UTC date and 5-minute start time</strong>
+
+          <div class="field">
+            <label for="threshold-input" class="field-label"><span class="step-index" aria-hidden="true">3</span> ${escapeHtml(COPY.stepThreshold)}</label>
+            <div class="currency-wrap">
+              <span class="currency-prefix" aria-hidden="true">$</span>
+              <input id="threshold-input" name="thresholdUsd" type="text" inputmode="decimal" class="input input-mono" placeholder="0.0008" autocomplete="off" aria-describedby="threshold-help threshold-error" aria-invalid="false" />
+            </div>
+            <p id="threshold-help" class="field-help">${escapeHtml(COPY.thresholdHelper)}</p>
+            <p id="threshold-error" class="field-error hidden"></p>
           </div>
-          <p id="window-help" class="field-help">${escapeHtml(COPY.windowHelper)}</p>
-          <p id="window-error" class="field-error hidden"></p>
-        </div>
 
-        <div class="field">
-          <label for="threshold-input" class="field-label">${escapeHtml(COPY.thresholdLabel)}</label>
-          <div class="currency-wrap">
-            <span class="currency-prefix" aria-hidden="true">$</span>
-            <input id="threshold-input" name="thresholdUsd" type="text" inputmode="decimal" class="input input-mono" placeholder="0.0008" autocomplete="off" aria-describedby="threshold-help threshold-error" aria-invalid="false" />
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary" id="submit-btn">${ICONS.search} ${escapeHtml(COPY.submitBtn)}</button>
+            <button type="button" class="btn btn-secondary" id="reset-btn">${escapeHtml(COPY.resetBtn)}</button>
           </div>
-          <p id="threshold-help" class="field-help">${escapeHtml(COPY.thresholdHelper)}</p>
-          <p id="threshold-error" class="field-error hidden"></p>
-        </div>
-
-        <div class="form-actions">
-          <button type="submit" class="btn btn-primary" id="submit-btn">${ICONS.search} ${escapeHtml(COPY.submitBtn)}</button>
-          <button type="button" class="btn btn-secondary" id="reset-btn">${escapeHtml(COPY.resetBtn)}</button>
-        </div>
-
-        <p class="form-footnote">${escapeHtml(COPY.formFootnote)}</p>
-      </form>
+        </form>
+      </section>
     </section>
-  </aside>
 
-  <section class="report-col" aria-label="Verification report">
-    <div id="live-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
-
-    <div id="report-surface" class="panel" aria-busy="false">
-      <div class="empty-state">
-        <h2 class="empty-heading">${escapeHtml(COPY.emptyHeading)}</h2>
-        <p class="empty-lead">${escapeHtml(COPY.emptyLead)}</p>
-        <div class="steps-grid">${stepsHtml}</div>
-        <p class="empty-footer-note">${escapeHtml(COPY.emptyFooterNote)}</p>
+    <section class="report-col" id="evidence" aria-label="Verification report">
+      <div class="report-label">
+        <span class="demo-label">${escapeHtml(COPY.reportLabel)}</span>
+        <a class="attribution-link" href="https://www.coingecko.com/en/api" target="_blank" rel="noopener noreferrer">${escapeHtml(COPY.attributionText)}</a>
       </div>
-    </div>
-  </section>
+      <div id="live-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+      <div id="report-surface" class="panel" aria-busy="false">
+        ${emptyStateHtml()}
+      </div>
+    </section>
+  </div>
 </main>
 
 <footer class="site-footer">
   <div class="footer-inner">
     <span>${escapeHtml(COPY.footerText)}</span>
-    <span>${escapeHtml(COPY.footerAttributionLead)}
-      <a class="attribution-link" href="https://www.coingecko.com/en/api" target="_blank" rel="noopener noreferrer">${escapeHtml(COPY.attributionText)}</a>
-    </span>
+    <a class="attribution-link" href="https://www.coingecko.com/en/api" target="_blank" rel="noopener noreferrer">${escapeHtml(COPY.attributionText)}</a>
   </div>
 </footer>
 

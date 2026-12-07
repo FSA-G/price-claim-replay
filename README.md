@@ -10,12 +10,14 @@ and returns one of four evidence verdicts with links to every source. No account
 Built for editors, community analysts, and creators who need to check an intrahour price claim about a small Solana
 token before they publish it.
 
-![Limited evidence verdict](docs/limited-evidence.png)
+![Multi-pool verdict, dark mode](docs/dark-multi-pool.png)
 
-Other states: [multi-pool](docs/multi-pool.png) · [threshold not observed](docs/threshold-not-observed.png) ·
-[404 mint not found](docs/error-404.png). All screenshots come from the running app on 7 Dec 2026 with the public
-GeckoTerminal endpoint. The three verdict screens use labeled design fixtures served by `/?review=<state>` (only with
-`ENABLE_REVIEW_PAGES=true`); the 404 screen is a live state.
+More views of the Solana-theme UI: [limited evidence, dark mode](docs/dark-limited-evidence.png),
+[threshold not observed, light mode](docs/light-threshold-not-observed.png),
+[OHLC chart with the price tooltip open](docs/chart-tooltip-320.png).
+The screenshots show the running app (dark mode default, light theme from the header toggle) on 7 Dec 2026 with the
+public GeckoTerminal endpoint; the verdict views use labeled design fixtures served by `/?review=<state>` (only with
+`ENABLE_REVIEW_PAGES=true`).
 
 > Data by [Coingecko API](https://www.coingecko.com/en/api)
 
@@ -91,7 +93,7 @@ look.
 Other commands:
 
 ```bash
-npm test                                   # build + 134 tests (2 live tests skipped unless LIVE_TESTS=1)
+npm test                                   # build + 147 tests (2 live tests skipped unless LIVE_TESTS=1)
 node dist/scripts/probe.js <mint> <startIsoUtc> <thresholdUsd>
 ```
 
@@ -153,7 +155,7 @@ Dockerfile, fly.toml    container image and Fly.io config
 
 ## Testing and security
 
-- `npm test`: 134 tests, 132 passed, 0 failed, 2 skipped (live tests need `LIVE_TESTS=1`).
+- `npm test`: 147 tests, 145 passed, 0 failed, 2 skipped (live tests need `LIVE_TESTS=1`).
 - Independent QA pass: end-to-end checks of the curated examples, all 10 UI states, the copy button, and layouts at
   375 px (mobile) and 1280 px (desktop) with no horizontal overflow.
 - Independent security review: per-client and server rate limits, timeouts on every upstream call, bounded queues,

@@ -254,14 +254,14 @@ test("GET / memuat struktur UI lengkap (10 keadaan) dan atribusi", async () => {
   await withServer(makeDeps(), async (base) => {
     const page = await fetch(`${base}/`);
     const html = await page.text();
-    assert.match(html, /Curated examples/);
-    assert.match(html, /Check a price claim/);
-    assert.match(html, /Replay a price claim before you publish/);
+    assert.match(html, /Try an example/);
+    assert.match(html, /Check a claim/);
+    assert.match(html, /Ready when you are/);
     assert.match(html, /data-example="single_spike"/);
     assert.match(html, /https:\/\/www\.coingecko\.com\/en\/api/);
     assert.match(html, /open-graph\.png/);
     assert.match(html, /Check Solana price claims against historical data\./);
-    assert.match(html, /src="\/logo\.svg"/);
+    assert.match(html, /class="brand-mark"/);
     assert.match(html, /aria-live="polite"/);
     assert.equal((html.match(/<script type="application\/json"/g) ?? []).length, 1);
   });

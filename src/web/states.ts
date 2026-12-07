@@ -164,14 +164,14 @@ export function renderStatesPage(): string {
 <title>${escapeHtml(STATE_COPY.title)}</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <style>
-  body { margin: 0; font-family: 'Inter', 'Segoe UI', system-ui, sans-serif; background: #18211C; color: #FAFBF9; }
-  .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 12px 16px; border-bottom: 1px solid #394840; }
+  body { margin: 0; font-family: "Segoe UI", system-ui, sans-serif; background: #110d1b; color: #f6f3fd; }
+  .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 12px 16px; border-bottom: 1px solid #483b5c; }
   .bar strong { margin-right: 8px; font-size: 0.9rem; }
-  .bar span.hint { color: #C7D3CC; font-size: 0.8125rem; flex-basis: 100%; }
-  .chip { min-height: 36px; padding: 6px 12px; border-radius: 6px; border: 1px solid #394840; background: #27342D; color: #FAFBF9; font: inherit; font-size: 0.8125rem; cursor: pointer; }
-  .chip[aria-pressed="true"] { background: #0F5C4D; border-color: #9CCFC2; font-weight: 600; }
-  .chip:focus-visible { outline: 2px solid #FAFBF9; outline-offset: 2px; }
-  iframe { width: 100%; border: 0; display: block; height: calc(100vh - 110px); background: #F5F6F2; }
+  .bar span.hint { color: #c6bdd5; font-size: 0.8125rem; flex-basis: 100%; }
+  .chip { min-height: 44px; padding: 6px 12px; border-radius: 8px; border: 1px solid #86779d; background: #171320; color: #f6f3fd; font: inherit; font-size: 0.8125rem; cursor: pointer; }
+  .chip[aria-pressed="true"] { background: #251e36; border-color: #d5b6ff; font-weight: 600; }
+  .chip:focus-visible { outline: 2px solid #d5b6ff; outline-offset: 2px; }
+  iframe { width: 100%; border: 0; display: block; height: calc(100vh - 118px); background: #110d1b; }
 </style>
 </head>
 <body>
