@@ -1,0 +1,8 @@
+# Aturan bawaan gitleaks + pengecualian untuk alamat publik Solana yang bukan rahasia.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Alamat mint publik USDC di Solana (bukan rahasia), dipakai di fixture tes"
+regexTarget = "match"
+regexes = ['''EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v''']

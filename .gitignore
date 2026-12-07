@@ -1,0 +1,22 @@
+# Dependensi dan hasil build
+node_modules/
+dist/
+coverage/
+
+# Rahasia lokal: hanya .env.example (placeholder) yang boleh masuk repo
+.env
+.env.*
+!.env.example
+.fly/
+
+# Log dan berkas OS/editor
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Catatan internal tim (tidak untuk repo publik)
+DEMO-CANDIDATES.md
+gitleaks-report*.json
